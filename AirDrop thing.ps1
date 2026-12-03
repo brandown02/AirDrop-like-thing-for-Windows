@@ -1,11 +1,13 @@
-param([switch]$MonitorBackground, [switch]$MonitorHttp, [switch]$AutoInstall, [switch]$OpenAyuda, [switch]$Uninstall)
+﻿param([switch]$MonitorBackground, [switch]$MonitorHttp, [switch]$AutoInstall, [switch]$OpenAyuda, [switch]$Uninstall)
 $global:CodigoEnMemoria = (Get-PSCallStack)[0].Position.StartScriptPosition.GetFullScript()
 $global:SalirSinVentana = $false
 $global:AppIsRunning = $false
 
-$AppVersion         = "v3.1"
+$AppVersion         = "v3.2"
 $GitHubRepo         = "brandown02/AirDrop-like-thing-for-Windows"
 $UpdateAssetName = "AirDrop.thing.ps1"
+$AirPlayAssetName = "AirPlayReceiver.exe"
+$AirPlayExeName   = "AirPlayReceiver.exe"
 
 # ==========================================================
 # IMAGENES Y AUDIO EN BASE64
@@ -63,7 +65,13 @@ $vbsGuiPath         = "$appDataFolder\GUI.vbs"
 $vbsUninstallPath   = "$appDataFolder\Uninstall.vbs"
 $startMenuPath      = Join-Path ([Environment]::GetFolderPath('Programs')) "AirDrop.lnk"
 $uninstallRegPath   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AirDrop"
-
+$airPlayExePath     = Join-Path $appDataFolder $AirPlayExeName
+$airPlayVbsPath     = Join-Path $appDataFolder "AirPlay.vbs"
+$airPlayCfgPath     = Join-Path $appDataFolder "airplay.cfg"
+$airPlayLogPath     = Join-Path $appDataFolder "airplay_debug.log"
+$airPlayKeyPath     = Join-Path $appDataFolder "airplay_key.pem"
+$airPlayRunRegPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$airPlayRunRegName  = "AirDrop_AirPlay"
 $TaskNameSMB  = "AirDrop (SMB)"
 $TaskNameHTTP = "AirDrop (HTTP)"
 $isInstalled  = if ($PSCommandPath) { ((Split-Path $PSCommandPath -Parent) -eq $appDataFolder) } else { $false }
@@ -1245,6 +1253,8 @@ function Invoke-AirDropUninstall {
     if ($exitCode -ne 0) { return $false }
 
     # Limpieza de claves HKCU del usuario actual (fuera del proceso elevado para evitar desajustes de perfil)
+    Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
     Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\AirDrop.App' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $uninstallRegPath -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $startMenuPath) { Remove-Item $startMenuPath -Force -ErrorAction SilentlyContinue }
@@ -2037,6 +2047,15 @@ $d_FadeFilaPC = "0:0:0.3"
         </Style>
 
         <!-- SWITCH MACOS (Sin filtración azul en 2do plano, transición de color y física elástica a 144 FPS) -->
+        <Style TargetType="Button" x:Key="BotonMacSecundarioPeligro" BasedOn="{StaticResource BotonMacSecundario}">
+            <Setter Property="Foreground" Value="#FF3B30"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
+                    <Setter Property="Foreground" Value="#86868B"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
         <Style TargetType="CheckBox" x:Key="MacCheckbox">
             <Setter Property="Foreground" Value="#1D1D1F"/>
             <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
@@ -3563,6 +3582,25 @@ $d_FadeFilaPC = "0:0:0.3"
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Tarjeta de Modulo AirPlay -->
+                                    <Border Background="#FFFFFF" BorderBrush="#E5E5EA" BorderThickness="1" CornerRadius="8" Margin="0,0,0,8" Padding="12,9" RenderOptions.ClearTypeHint="Enabled">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,5">
+                                                <TextBlock x:Name="TxtAirPlayTitle" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13" FontWeight="SemiBold" Foreground="#1D1D1F" HorizontalAlignment="Left" Text="M&#x00F3;dulo AirPlay" VerticalAlignment="Center"/>
+                                                <Button x:Name="BtnAirPlayAction" Content="Descargar" FontSize="12" HorizontalAlignment="Right" Margin="0" Padding="10,3" VerticalAlignment="Center" Style="{StaticResource BotonMacSecundario}"/>
+                                            </Grid>
+                                            <TextBlock x:Name="TxtAirPlayDesc" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12" Foreground="#48484A" LineHeight="17" Text="Recib&#x00ED; video, m&#x00FA;sica y duplicaci&#x00F3;n de pantalla desde tu iPhone por AirPlay. 'Eliminar' cierra el receptor, quita su inicio con Windows y borra el m&#x00F3;dulo y su configuraci&#x00F3;n." TextWrapping="Wrap"/>
+                                            <Grid x:Name="PanelAirPlayStartup" Visibility="Collapsed" Margin="0,8,0,0">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="1"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+                                                <Rectangle Grid.Row="0" Height="1" Fill="#EFEFF4"/>
+                                                <CheckBox x:Name="ChkAirPlayWindows" Grid.Row="1" Style="{StaticResource MacCheckbox}" Content="Iniciar con Windows" FontSize="12.5" Margin="0,8,0,0"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- 5. Desinstalar (Con el botón integrado al estilo Configuración de macOS) -->
                                     <Border Background="#FFFFFF" BorderBrush="#E5E5EA" BorderThickness="1" CornerRadius="8" Margin="0,0,0,2" Padding="12,9" RenderOptions.ClearTypeHint="Enabled">
                                         <StackPanel>
@@ -3593,7 +3631,7 @@ $d_FadeFilaPC = "0:0:0.3"
                                                     </Button.Style>
                                                 </Button>
                                             </Grid>
-                                            <TextBlock x:Name="TxtAyuda5Body1" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12" Foreground="#48484A" LineHeight="17" Margin="0,0,0,5" Text="Elimina el usuario local creado, borra la tarea programada, limpia el Registro de notificaciones, cierra el script en segundo plano, quita el acceso directo del Men&#x00FA; de Inicio y elimina %APPDATA%\AirDrop." TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="TxtAyuda5Body1" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12" Foreground="#48484A" LineHeight="17" Margin="0,0,0,5" Text="Elimina el usuario local creado, borra la tarea programada, limpia el Registro de notificaciones, cierra el script en segundo plano, borra el m&#x00F3;dulo AirPlay (si est&#x00E1; instalado), quita el acceso directo del Men&#x00FA; de Inicio y elimina %APPDATA%\AirDrop." TextWrapping="Wrap"/>
                                             <TextBlock x:Name="TxtAyuda5Body2" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12" Foreground="#6E6E73" LineHeight="17" Text="&#x2022; Qu&#x00E9; no revierte: La conexi&#x00F3;n de red permanece como 'Privada', se conservan los permisos NTFS locales de esa carpeta y quedan activas las reglas seguras del Firewall y de cifrado de 128 bits en Windows." TextOptions.TextHintingMode="Fixed" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </Border>
@@ -3712,6 +3750,7 @@ $global:Window.Add_Activated({
             $global:TimerCheckActivate.Stop()
             Actualizar-EstadoSwitchRed
             Actualizar-EstadoSwitchWindows
+            if (Get-Command Actualizar-UIAirPlay -ErrorAction SilentlyContinue) { Actualizar-UIAirPlay }
         })
         $global:TimerCheckActivate.Start()
     }
@@ -3945,7 +3984,7 @@ $global:DictLangs["es"] = @{
         "TxtSuccess"                 = "Carpeta compartida con $([char]0x00E9)xito"
 
         # --- Diálogos de Confirmación ---
-        "TxtBodyDesinstalar"         = "Se desinstalar$([char]0x00E1) AirDrop y todos sus componentes. La carpeta dejar$([char]0x00E1) de compartirse y de estar disponible en red, pero tus archivos no se modificar$([char]0x00E1)n."
+        "TxtBodyDesinstalar"         = "Se desinstalar$([char]0x00E1) AirDrop, el m$([char]0x00F3)dulo AirPlay (si est$([char]0x00E1) instalado) y todos sus componentes. La carpeta dejar$([char]0x00E1) de compartirse y de estar disponible en red, pero tus archivos no se modificar$([char]0x00E1)n."
         "TxtRedPregunta"             = "$([char]0x00BF)Confi$([char]0x00E1)s en la red conectada actualmente?"
         "TxtRedDetalle"              = "El perfil de red pasar$([char]0x00E1) a ser Privado. No actives esta opci$([char]0x00F3)n en redes Wi-Fi p$([char]0x00FA)blicas."
 
@@ -3963,7 +4002,7 @@ $global:DictLangs["es"] = @{
         "TxtIdiomaDesc"              = "Seleccion$([char]0x00E1) el idioma de la interfaz. Los idiomas agregados manualmente se cargan autom$([char]0x00E1)ticamente desde la carpeta Langs (requiere reiniciar la app)."
         "TxtAyuda5Title"             = "Desinstalar"
         "BtnDesinstalar"             = "Desinstalar AirDrop"
-        "TxtAyuda5Body1"             = "Deja de compartir la carpeta, elimina el usuario local creado, borra las tareas programadas, limpia el Registro de notificaciones, cierra el script en segundo plano, quita el acceso directo del Men$([char]0x00FA) de Inicio y elimina %APPDATA%\AirDrop."
+        "TxtAyuda5Body1"             = "Deja de compartir la carpeta, elimina el usuario local creado, borra las tareas programadas, limpia el Registro de notificaciones, cierra el script en segundo plano, borra el m$([char]0x00F3)dulo AirPlay y su inicio con Windows (si est$([char]0x00E1) instalado), quita el acceso directo del Men$([char]0x00FA) de Inicio y elimina %APPDATA%\AirDrop."
         "TxtAyuda5Body2"             = "$([char]0x2022) Qu$([char]0x00E9) no revierte: La conexi$([char]0x00F3)n de red permanece como Privada, se conservan los permisos NTFS locales de esa carpeta y quedan activas las reglas del Firewall de Windows y el cifrado NTLM de 128 bits."
         "RepoText"                   = "github.com/brandown02/AirDrop-like-thing-for-Windows"
 
@@ -4058,7 +4097,7 @@ $global:DictLangs["es"] = @{
         "TxtAyuda3Body_HTTP"         = "Habilita o deshabilita la tarea programada 'AirDrop (HTTP)' en Windows para que el receptor arranque autom$([char]0x00E1)ticamente en segundo plano al iniciar sesi$([char]0x00F3)n."
         "TxtAyuda4Title_HTTP"        = "Crear contrase$([char]0x00F1)a | Cambiar contrase$([char]0x00F1)a"
         "TxtAyuda4Body_HTTP"         = "Define la contrase$([char]0x00F1)a de acceso que env$([char]0x00ED)a el atajo de iOS (encabezado X-Auth-Token) para impedir que otros dispositivos de la red entren o env$([char]0x00ED)en archivos sin autorizaci$([char]0x00F3)n."
-        "TxtAyuda5Body1_HTTP"        = "Restaura los permisos de red HTTP a su estado original, borra las tareas programadas, limpia el Registro de notificaciones, cierra el script en segundo plano, quita el acceso directo del Men$([char]0x00FA) de Inicio y elimina %APPDATA%\AirDrop."
+        "TxtAyuda5Body1_HTTP"        = "Restaura los permisos de red HTTP a su estado original, borra las tareas programadas, limpia el Registro de notificaciones, cierra el script en segundo plano, borra el m$([char]0x00F3)dulo AirPlay y su inicio con Windows (si est$([char]0x00E1) instalado), quita el acceso directo del Men$([char]0x00FA) de Inicio y elimina %APPDATA%\AirDrop."
         "TxtAyuda5Body2_HTTP"        = "$([char]0x2022) Qu$([char]0x00E9) no revierte: La conexi$([char]0x00F3)n de red permanece como Privada."
         "TxtModoPreg_ToHTTP"         = "$([char]0x00BF)Cambiar al modo HTTP?"
         "TxtModoDet_ToHTTP"          = "Se eliminar$([char]0x00E1) el usuario local creado y la carpeta dejar$([char]0x00E1) de compartirse en red. La conexi$([char]0x00F3)n de red permanecer$([char]0x00E1) como Privada, y se conservar$([char]0x00E1)n los permisos NTFS locales, las reglas del Firewall de Windows y el cifrado NTLM de 128 bits para compartir archivos."
@@ -4081,6 +4120,15 @@ $global:DictLangs["es"] = @{
         "TxtUpdateAlDia"             = "Ya ten$([char]0x00E9)s la $([char]0x00FA)ltima versi$([char]0x00F3)n ({ver})."
         "TxtUpdateDisponible"        = "Hay una nueva versi$([char]0x00F3)n disponible: {new} (actual: {ver})."
         "TxtUpdateError"             = "No se pudo comprobar si hay actualizaciones (actual: {ver})."
+        "TxtAirPlayTitle"            = "M$([char]0x00F3)dulo AirPlay"
+        "TxtAirPlayDesc"             = "Recib$([char]0x00ED) video, m$([char]0x00FA)sica y duplicaci$([char]0x00F3)n de pantalla desde tu iPhone por AirPlay. 'Eliminar' cierra el receptor, quita su inicio con Windows y borra el m$([char]0x00F3)dulo y su configuraci$([char]0x00F3)n."
+        "TxtAirPlayDescargando"      = "Descargando m$([char]0x00F3)dulo AirPlay..."
+        "TxtAirPlayDescargandoPct"   = "Descargando m$([char]0x00F3)dulo AirPlay ({pct}%)..."
+        "TxtAirPlayError"            = "No se pudo descargar el m$([char]0x00F3)dulo AirPlay. Verific$([char]0x00E1) tu conexi$([char]0x00F3)n o el lanzamiento en GitHub."
+        "BtnAirPlayDescargar"        = "Descargar"
+        "BtnAirPlayDescargando"      = "Descargando..."
+        "BtnAirPlayEliminar"         = "Eliminar"
+        "ChkAirPlayWindows"          = "Iniciar con Windows"
     }
 }
 
@@ -4109,7 +4157,7 @@ $global:DictLangs["en"] = @{
         "TxtSuccess"                 = "Folder shared successfully"
 
         # --- Confirmation Dialogs ---
-        "TxtBodyDesinstalar"         = "AirDrop and all its components will be removed. Folder sharing and network access will be turned off, but your files won't be touched."
+        "TxtBodyDesinstalar"         = "AirDrop, the AirPlay module (if installed), and all their components will be removed. Folder sharing and network access will be turned off, but your files won't be touched."
         "TxtRedPregunta"             = "Do you trust this network?"
         "TxtRedDetalle"              = "Your network profile will be set to Private. Don't turn this on when connected to public Wi-Fi."
 
@@ -4127,7 +4175,7 @@ $global:DictLangs["en"] = @{
         "TxtIdiomaDesc"              = "Choose the display language. Manually added language packs are loaded automatically from the Langs folder (requires restarting the app)."
         "TxtAyuda5Title"             = "Uninstall"
         "BtnDesinstalar"             = "Uninstall AirDrop"
-        "TxtAyuda5Body1"             = "Turns off folder sharing, removes the local Windows user created by the app, deletes the scheduled tasks and notification Registry key, stops the background process, and removes the Start Menu shortcut and %APPDATA%\AirDrop."
+        "TxtAyuda5Body1"             = "Turns off folder sharing, removes the local Windows user created by the app, deletes the scheduled tasks and notification Registry key, stops the background process, removes the AirPlay module and its Windows startup entry (if installed), and deletes the Start Menu shortcut and %APPDATA%\AirDrop."
         "TxtAyuda5Body2"             = "$([char]0x2022) What isn't reverted: Your network profile remains Private, local NTFS folder permissions are kept, and Windows Firewall rules and 128-bit NTLM encryption remain active."
         "RepoText"                   = "github.com/brandown02/AirDrop-like-thing-for-Windows"
 
@@ -4222,7 +4270,7 @@ $global:DictLangs["en"] = @{
         "TxtAyuda3Body_HTTP"         = "Enables or disables the 'AirDrop (HTTP)' scheduled task so the HTTP receiver starts automatically when you sign in to Windows."
         "TxtAyuda4Title_HTTP"        = "Create password | Change password"
         "TxtAyuda4Body_HTTP"         = "Sets the access password sent by the iOS Shortcut (X-Auth-Token header) so other devices on the network can't connect or upload files without permission."
-        "TxtAyuda5Body1_HTTP"        = "Restores HTTP network permissions to their original state, deletes the scheduled tasks and notification Registry key, stops the background process, and removes the Start Menu shortcut and %APPDATA%\AirDrop."
+        "TxtAyuda5Body1_HTTP"        = "Restores HTTP network permissions to their original state, deletes the scheduled tasks and notification Registry key, stops the background process, removes the AirPlay module and its Windows startup entry (if installed), and deletes the Start Menu shortcut and %APPDATA%\AirDrop."
         "TxtAyuda5Body2_HTTP"        = "$([char]0x2022) What isn't reverted: Your network profile remains Private."
         "TxtModoPreg_ToHTTP"         = "Switch to HTTP mode?"
         "TxtModoDet_ToHTTP"          = "The local Windows user will be deleted and folder sharing will be turned off. Your network profile will remain Private, and local NTFS permissions, Windows Firewall rules, and 128-bit NTLM encryption for file sharing will be kept."
@@ -4245,6 +4293,15 @@ $global:DictLangs["en"] = @{
         "TxtUpdateAlDia"             = "You're up to date ({ver})."
         "TxtUpdateDisponible"        = "Version {new} is available (current: {ver})."
         "TxtUpdateError"             = "Couldn't check for updates (current: {ver})."
+        "TxtAirPlayTitle"            = "AirPlay module"
+        "TxtAirPlayDesc"             = "Stream video, music, and screen mirroring from your iPhone via AirPlay. 'Remove' stops the receiver, removes its Windows startup entry, and deletes the module and its settings."
+        "TxtAirPlayDescargando"      = "Downloading AirPlay module..."
+        "TxtAirPlayDescargandoPct"   = "Downloading AirPlay module ({pct}%)..."
+        "TxtAirPlayError"            = "Couldn't download the AirPlay module. Check your connection or GitHub release."
+        "BtnAirPlayDescargar"        = "Download"
+        "BtnAirPlayDescargando"      = "Downloading..."
+        "BtnAirPlayEliminar"         = "Remove"
+        "ChkAirPlayWindows"          = "Start with Windows"
     }
 }
 
@@ -4435,6 +4492,9 @@ function Set-Idioma([string]$langCode) {
     Aplicar-ModoInterfaz $cfg.Modo
     if (Get-Command Actualizar-UIActualizaciones -ErrorAction SilentlyContinue) {
         Actualizar-UIActualizaciones
+    }
+    if (Get-Command Actualizar-UIAirPlay -ErrorAction SilentlyContinue) {
+        Actualizar-UIAirPlay
     }
 }
 
@@ -5245,7 +5305,282 @@ if ($BtnBuscarActualizaciones) {
 }
 
 # ==========================================================
-# FUNCION DE TRANSICION ASIMETRICA ESTILO MACOS SEQUOIA (144 FPS SIN SALTOS)
+# MODULO AIRPLAY (DESCARGA DIRECTA EN %APPDATA%\AirDrop, INICIO CON WINDOWS Y BORRADO)
+# ==========================================================
+$BtnAirPlayAction        = $global:Window.FindName("BtnAirPlayAction")
+$TxtAirPlayDesc          = $global:Window.FindName("TxtAirPlayDesc")
+$PanelAirPlayStartup     = $global:Window.FindName("PanelAirPlayStartup")
+$ChkAirPlayWindows       = $global:Window.FindName("ChkAirPlayWindows")
+$global:AirPlayState     = "Idle"   # Idle | Downloading | Error
+$global:AirPlayPct       = -1
+$global:AirPlayBusy      = $false
+$global:IgnorarClickAirPlayWin = $false
+
+function Test-AirPlayInstalled {
+    return (Test-Path -LiteralPath $airPlayExePath -PathType Leaf)
+}
+
+function Test-AirPlayStartupEnabled {
+    try {
+        $prop = Get-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+        return ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.$airPlayRunRegName))
+    } catch { return $false }
+}
+
+function Ensure-AirPlayLauncherVbs {
+    if (-not (Test-Path -LiteralPath $appDataFolder)) {
+        New-Item -ItemType Directory -Path $appDataFolder -Force | Out-Null
+    }
+    $vbsLine1 = 'Set WshShell = CreateObject("WScript.Shell")'
+    $vbsLine2 = 'WshShell.Run """" & CreateObject("WScript.Shell").ExpandEnvironmentStrings("%APPDATA%") & "\AirDrop\' + $AirPlayExeName + '""", 0, False'
+    $vbsContent = "$vbsLine1`r`n$vbsLine2"
+    Set-Content -LiteralPath $airPlayVbsPath -Value $vbsContent -Encoding Ascii
+}
+
+function Start-AirPlayModuleIfNeeded {
+    if (-not (Test-AirPlayInstalled)) { return }
+    $procName = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+    $running  = Get-Process -Name $procName -ErrorAction SilentlyContinue
+    if (-not $running) {
+        Ensure-AirPlayLauncherVbs
+        Start-Process wscript.exe -ArgumentList "`"$airPlayVbsPath`""
+    }
+}
+
+function Actualizar-UIAirPlay {
+    if (-not $BtnAirPlayAction -or -not $TxtAirPlayDesc -or -not $PanelAirPlayStartup) { return }
+
+    if ($global:AirPlayState -eq "Downloading") {
+        $BtnAirPlayAction.Content        = Get-LangString "BtnAirPlayDescargando"
+        $BtnAirPlayAction.Style          = $global:Window.FindResource("BotonMacSecundario")
+        $BtnAirPlayAction.IsEnabled      = $false
+        $PanelAirPlayStartup.Visibility  = "Collapsed"
+        if ($global:AirPlayPct -ge 0 -and $global:AirPlayPct -le 100) {
+            $TxtAirPlayDesc.Text = (Get-LangString "TxtAirPlayDescargandoPct").Replace("{pct}", [string]$global:AirPlayPct)
+        } else {
+            $TxtAirPlayDesc.Text = Get-LangString "TxtAirPlayDescargando"
+        }
+        return
+    }
+
+    if (Test-AirPlayInstalled) {
+        $BtnAirPlayAction.Content        = Get-LangString "BtnAirPlayEliminar"
+        $BtnAirPlayAction.Style          = $global:Window.FindResource("BotonMacSecundarioPeligro")
+        $BtnAirPlayAction.IsEnabled      = $true
+        $TxtAirPlayDesc.Text             = Get-LangString "TxtAirPlayDesc"
+        $PanelAirPlayStartup.Visibility  = "Visible"
+        if ($ChkAirPlayWindows) {
+            $ChkAirPlayWindows.Content = Get-LangString "ChkAirPlayWindows"
+            $global:IgnorarClickAirPlayWin = $true
+            $ChkAirPlayWindows.IsChecked   = Test-AirPlayStartupEnabled
+            $global:IgnorarClickAirPlayWin = $false
+        }
+    } else {
+        $BtnAirPlayAction.Content        = Get-LangString "BtnAirPlayDescargar"
+        $BtnAirPlayAction.Style          = $global:Window.FindResource("BotonMacSecundario")
+        $BtnAirPlayAction.IsEnabled      = $true
+        $PanelAirPlayStartup.Visibility  = "Collapsed"
+        if ($global:AirPlayState -eq "Error") {
+            $TxtAirPlayDesc.Text = Get-LangString "TxtAirPlayError"
+        } else {
+            $TxtAirPlayDesc.Text = Get-LangString "TxtAirPlayDesc"
+        }
+    }
+}
+
+function Start-AirPlayModuleDownload {
+    if ($global:AirPlayBusy) { return }
+    $global:AirPlayBusy  = $true
+    $global:AirPlayState = "Downloading"
+    $global:AirPlayPct   = -1
+    Actualizar-UIAirPlay
+
+    $syncAp = [hashtable]::Synchronized(@{
+        Done  = $false
+        Error = $false
+        Pct   = -1
+    })
+
+    $workerAp = {
+        param($syncAp, $repo, $assetName, $exeName, $destFolder, $destExe)
+        $tmpFile = Join-Path $destFolder ($exeName + ".tmp")
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            if (-not (Test-Path -LiteralPath $destFolder)) {
+                New-Item -ItemType Directory -Path $destFolder -Force | Out-Null
+            }
+
+            $dlUrl = $null
+            $candidateDirect = "https://github.com/$repo/releases/latest/download/$assetName"
+            try {
+                $head = [System.Net.HttpWebRequest]::Create($candidateDirect)
+                $head.Method = "HEAD"
+                $head.AllowAutoRedirect = $true
+                $head.Timeout = 8000
+                $head.UserAgent = "AirDrop-Windows"
+                $hResp = $head.GetResponse()
+                if ([int]$hResp.StatusCode -ge 200 -and [int]$hResp.StatusCode -lt 400) {
+                    $dlUrl = $candidateDirect
+                }
+                $hResp.Close()
+            } catch {}
+
+            if ([string]::IsNullOrWhiteSpace($dlUrl)) {
+                $releases = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=5" -Headers @{ "User-Agent" = "AirDrop-Windows" } -TimeoutSec 10 -ErrorAction Stop)
+                foreach ($rel in $releases) {
+                    if (-not $rel.assets) { continue }
+                    $found = $rel.assets | Where-Object { $_.name -match '(?i)airplay.*\.exe$' } | Select-Object -First 1
+                    if ($found -and $found.browser_download_url) {
+                        $dlUrl = [string]$found.browser_download_url
+                        break
+                    }
+                }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($dlUrl)) {
+                $syncAp.Error = $true
+                return
+            }
+
+            $req = [System.Net.HttpWebRequest]::Create($dlUrl)
+            $req.AllowAutoRedirect = $true
+            $req.Timeout = 30000
+            $req.ReadWriteTimeout = 30000
+            $req.UserAgent = "AirDrop-Windows"
+            $resp = $req.GetResponse()
+            try {
+                $total = $resp.ContentLength
+                $inStr = $resp.GetResponseStream()
+                $outFs = [System.IO.File]::Create($tmpFile)
+                try {
+                    $buf = New-Object byte[] 65536
+                    $readTotal = [long]0
+                    while (($n = $inStr.Read($buf, 0, $buf.Length)) -gt 0) {
+                        $outFs.Write($buf, 0, $n)
+                        $readTotal += $n
+                        if ($total -gt 0) {
+                            $syncAp.Pct = [int][Math]::Min(99, [Math]::Floor(($readTotal * 100.0) / $total))
+                        }
+                    }
+                } finally {
+                    $outFs.Close()
+                    $inStr.Close()
+                }
+            } finally {
+                $resp.Close()
+            }
+
+            $procName = [System.IO.Path]::GetFileNameWithoutExtension($exeName)
+            Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 150
+
+            if (Test-Path -LiteralPath $destExe) {
+                Remove-Item -LiteralPath $destExe -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $tmpFile -Destination $destExe -Force
+
+            if (-not (Test-Path -LiteralPath $destExe -PathType Leaf)) {
+                $syncAp.Error = $true
+                return
+            }
+            $syncAp.Pct = 100
+        } catch {
+            $syncAp.Error = $true
+        } finally {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+            $syncAp.Done = $true
+        }
+    }
+
+    $rsAp = [runspacefactory]::CreateRunspace()
+    $rsAp.Open()
+    $psAp = [powershell]::Create()
+    $psAp.Runspace = $rsAp
+    [void]$psAp.AddScript($workerAp).AddArgument($syncAp).AddArgument($GitHubRepo).AddArgument($AirPlayAssetName).AddArgument($AirPlayExeName).AddArgument($appDataFolder).AddArgument($airPlayExePath)
+    $null = $psAp.BeginInvoke()
+
+    if ($global:TimerAirPlayDl) { $global:TimerAirPlayDl.Stop() }
+    $global:TimerAirPlayDl = New-Object System.Windows.Threading.DispatcherTimer
+    $global:TimerAirPlayDl.Interval = [TimeSpan]::FromMilliseconds(120)
+    $global:TimerAirPlayDl.Add_Tick({
+        if (-not $syncAp.Done) {
+            if ($syncAp.Pct -ne $global:AirPlayPct) {
+                $global:AirPlayPct = $syncAp.Pct
+                Actualizar-UIAirPlay
+            }
+            return
+        }
+        $global:TimerAirPlayDl.Stop()
+        $global:AirPlayBusy = $false
+
+        try { $psAp.Dispose() } catch {}
+        try { $rsAp.Close(); $rsAp.Dispose() } catch {}
+
+        if (-not $syncAp.Error -and (Test-AirPlayInstalled)) {
+            $global:AirPlayState = "Idle"
+            Ensure-AirPlayLauncherVbs
+            Start-AirPlayModuleIfNeeded
+        } else {
+            $global:AirPlayState = "Error"
+        }
+        Actualizar-UIAirPlay
+    }.GetNewClosure())
+    $global:TimerAirPlayDl.Start()
+}
+
+function Remove-AirPlayModule {
+    if ($global:AirPlayBusy) { return }
+    [System.Windows.Input.Mouse]::OverrideCursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $procName = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+        Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Wait-Wpf -Milliseconds 250
+
+        Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+        foreach ($f in @($airPlayExePath, $airPlayVbsPath, $airPlayCfgPath, $airPlayLogPath, $airPlayKeyPath, ($airPlayExePath + ".tmp"))) {
+            if (Test-Path -LiteralPath $f -PathType Leaf) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $global:AirPlayState = "Idle"
+    } finally {
+        [System.Windows.Input.Mouse]::OverrideCursor = $null
+    }
+    Actualizar-UIAirPlay
+}
+
+if ($BtnAirPlayAction) {
+    $BtnAirPlayAction.Add_Click({
+        if ($global:AirPlayBusy) { return }
+        if (Test-AirPlayInstalled) {
+            Remove-AirPlayModule
+        } else {
+            Start-AirPlayModuleDownload
+        }
+    })
+}
+
+if ($ChkAirPlayWindows) {
+    $ChkAirPlayWindows.Add_Click({
+        if ($global:IgnorarClickAirPlayWin) { return }
+        if (-not (Test-AirPlayInstalled)) {
+            Actualizar-UIAirPlay
+            return
+        }
+        if ([bool]$ChkAirPlayWindows.IsChecked) {
+            Ensure-AirPlayLauncherVbs
+            if (-not (Test-Path -Path $airPlayRunRegPath)) { New-Item -Path $airPlayRunRegPath -Force | Out-Null }
+            Set-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -Value "wscript.exe `"$airPlayVbsPath`""
+            Start-AirPlayModuleIfNeeded
+        } else {
+            Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+        }
+    })
+}
+
+# ==========================================================# FUNCION DE TRANSICION ASIMETRICA ESTILO MACOS SEQUOIA (144 FPS SIN SALTOS)
 # ==========================================================
 function Transicion-Paneles {
     param($OcultarBody, $OcultarBotones, $MostrarBody, $MostrarBotones, [int]$Direccion = 1)
@@ -5572,6 +5907,7 @@ if ($isInstalled) {
 
                 Actualizar-EstadoSwitchWindows
                 Actualizar-EstadoSwitchRed
+                if (Get-Command Actualizar-UIAirPlay -ErrorAction SilentlyContinue) { Actualizar-UIAirPlay }
                 Start-AirDropUpdateCheck -Manual $false
 
                 $cfgModoArr = Get-AppConfig
@@ -6006,7 +6342,10 @@ WshShell.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Byp
 
         try {
             if (-not (Test-Path $uninstallRegPath)) { New-Item -Path $uninstallRegPath -Force | Out-Null }
-            $tamBytes = (Get-ChildItem -LiteralPath $appDataFolder -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            $updateDirExcl = (Join-Path $appDataFolder "Update") + "\"
+            $tamBytes = (Get-ChildItem -LiteralPath $appDataFolder -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.FullName.StartsWith($updateDirExcl, [System.StringComparison]::OrdinalIgnoreCase) } |
+                Measure-Object -Property Length -Sum).Sum
             $tamKB    = [Math]::Max(1, [int][Math]::Ceiling(([double]$tamBytes) / 1KB))
 
             Set-ItemProperty -Path $uninstallRegPath -Name "DisplayName"     -Value "AirDrop"
