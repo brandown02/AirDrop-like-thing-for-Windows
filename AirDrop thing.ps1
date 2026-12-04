@@ -5327,14 +5327,16 @@ function Test-AirPlayStartupEnabled {
     } catch { return $false }
 }
 
-function Ensure-AirPlayLauncherVbs {
-    if (-not (Test-Path -LiteralPath $appDataFolder)) {
-        New-Item -ItemType Directory -Path $appDataFolder -Force | Out-Null
-    }
-    $vbsLine1 = 'Set WshShell = CreateObject("WScript.Shell")'
-    $vbsLine2 = 'WshShell.Run """" & CreateObject("WScript.Shell").ExpandEnvironmentStrings("%APPDATA%") & "\AirDrop\' + $AirPlayExeName + '""", 0, False'
-    $vbsContent = "$vbsLine1`r`n$vbsLine2"
-    Set-Content -LiteralPath $airPlayVbsPath -Value $vbsContent -Encoding Ascii
+function Update-AirDropEstimatedSize {
+    try {
+        if (-not (Test-Path -Path $uninstallRegPath) -or -not (Test-Path -LiteralPath $appDataFolder)) { return }
+        $updateDirExcl = (Join-Path $appDataFolder "Update") + "\"
+        $tamBytes = (Get-ChildItem -LiteralPath $appDataFolder -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.FullName.StartsWith($updateDirExcl, [System.StringComparison]::OrdinalIgnoreCase) } |
+            Measure-Object -Property Length -Sum).Sum
+        $tamKB = [Math]::Max(1, [int][Math]::Ceiling(([double]$tamBytes) / 1KB))
+        New-ItemProperty -Path $uninstallRegPath -Name "EstimatedSize" -Value $tamKB -PropertyType DWord -Force | Out-Null
+    } catch {}
 }
 
 function Start-AirPlayModuleIfNeeded {
@@ -5342,11 +5344,9 @@ function Start-AirPlayModuleIfNeeded {
     $procName = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
     $running  = Get-Process -Name $procName -ErrorAction SilentlyContinue
     if (-not $running) {
-        Ensure-AirPlayLauncherVbs
-        Start-Process wscript.exe -ArgumentList "`"$airPlayVbsPath`""
+        Start-Process conhost.exe -ArgumentList "--headless `"$airPlayExePath`""
     }
 }
-
 function Actualizar-UIAirPlay {
     if (-not $BtnAirPlayAction -or -not $TxtAirPlayDesc -or -not $PanelAirPlayStartup) { return }
 
@@ -5520,8 +5520,11 @@ function Start-AirPlayModuleDownload {
 
         if (-not $syncAp.Error -and (Test-AirPlayInstalled)) {
             $global:AirPlayState = "Idle"
-            Ensure-AirPlayLauncherVbs
+            if (Test-Path -LiteralPath $airPlayVbsPath -PathType Leaf) {
+                Remove-Item -LiteralPath $airPlayVbsPath -Force -ErrorAction SilentlyContinue
+            }
             Start-AirPlayModuleIfNeeded
+            Update-AirDropEstimatedSize
         } else {
             $global:AirPlayState = "Error"
         }
@@ -5544,6 +5547,7 @@ function Remove-AirPlayModule {
                 Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
             }
         }
+        Update-AirDropEstimatedSize
         $global:AirPlayState = "Idle"
     } finally {
         [System.Windows.Input.Mouse]::OverrideCursor = $null
@@ -5570,9 +5574,11 @@ if ($ChkAirPlayWindows) {
             return
         }
         if ([bool]$ChkAirPlayWindows.IsChecked) {
-            Ensure-AirPlayLauncherVbs
             if (-not (Test-Path -Path $airPlayRunRegPath)) { New-Item -Path $airPlayRunRegPath -Force | Out-Null }
-            Set-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -Value "wscript.exe `"$airPlayVbsPath`""
+            Set-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -Value "conhost.exe --headless `"$airPlayExePath`""
+            if (Test-Path -LiteralPath $airPlayVbsPath -PathType Leaf) {
+                Remove-Item -LiteralPath $airPlayVbsPath -Force -ErrorAction SilentlyContinue
+            }
             Start-AirPlayModuleIfNeeded
         } else {
             Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
