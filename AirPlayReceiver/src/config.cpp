@@ -39,6 +39,8 @@ extern "C" void config_defaults(AirPlayConfig *cfg) {
     cfg->lyrics_offset_ms = 2200;
     cfg->always_on_top = 1;
     cfg->volume_pct = 80;
+    cfg->win_cx = -99999;
+    cfg->win_cy = -99999;
 }
 
 extern "C" void config_init_path(const char *custom_path, char *out_path, int out_cap) {
@@ -77,6 +79,8 @@ static void clamp_config(AirPlayConfig *cfg) {
     cfg->always_on_top = cfg->always_on_top ? 1 : 0;
     if (cfg->volume_pct < 0) cfg->volume_pct = 0;
     if (cfg->volume_pct > 100) cfg->volume_pct = 100;
+    if (cfg->win_cx != -99999 && (cfg->win_cx < -32000 || cfg->win_cx > 32000)) cfg->win_cx = -99999;
+    if (cfg->win_cy != -99999 && (cfg->win_cy < -32000 || cfg->win_cy > 32000)) cfg->win_cy = -99999;
 }
 
 static int parse_config_file(const char *path, AirPlayConfig *cfg) {
@@ -115,6 +119,10 @@ static int parse_config_file(const char *path, AirPlayConfig *cfg) {
             cfg->always_on_top = atoi(val);
         } else if (strcmp(key, "volume_pct") == 0) {
             cfg->volume_pct = atoi(val);
+        } else if (strcmp(key, "win_cx") == 0) {
+            cfg->win_cx = atoi(val);
+        } else if (strcmp(key, "win_cy") == 0) {
+            cfg->win_cy = atoi(val);
         }
     }
     fclose(f);
@@ -142,8 +150,10 @@ extern "C" int config_save(const char *path, const AirPlayConfig *cfg) {
         "lock_aspect=%d\r\n"
         "lyrics_offset_ms=%d\r\n"
         "always_on_top=%d\r\n"
-        "volume_pct=%d\r\n",
-        c.preset, c.width, c.height, c.fps, c.vsync, c.audio_buffer_ms, c.lock_aspect, c.lyrics_offset_ms, c.always_on_top, c.volume_pct
+        "volume_pct=%d\r\n"
+        "win_cx=%d\r\n"
+        "win_cy=%d\r\n",
+        c.preset, c.width, c.height, c.fps, c.vsync, c.audio_buffer_ms, c.lock_aspect, c.lyrics_offset_ms, c.always_on_top, c.volume_pct, c.win_cx, c.win_cy
     );
     fclose(f);
     get_file_mtime(path, &g_last_mtime);

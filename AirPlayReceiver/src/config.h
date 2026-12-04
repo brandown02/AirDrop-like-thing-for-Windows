@@ -16,6 +16,8 @@ typedef struct {
     int  lyrics_offset_ms;/* adelanto de letra sincronizada en ms (ej: 2200) */
     int  always_on_top;   /* 1 = ventana siempre visible encima de otras */
     int  volume_pct;      /* ultimo volumen usado (0..100) */
+    int  win_cx;          /* centro X de la ventana (-99999 = centrado) */
+    int  win_cy;          /* centro Y de la ventana (-99999 = centrado) */
 } AirPlayConfig;
 
 void config_defaults(AirPlayConfig *cfg);

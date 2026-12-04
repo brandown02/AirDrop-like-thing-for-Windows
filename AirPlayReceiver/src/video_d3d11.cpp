@@ -40,11 +40,13 @@ using std::max;
 #define WM_APP_MUSIC_REDRAW  (WM_APP + 4)
 #define WM_APP_APPLY_TOPMOST (WM_APP + 5)
 #define WM_APP_URL_REDRAW    (WM_APP + 6)
-#define WM_APP_CONNECTING    (WM_APP + 7)
-#define TIMER_URL_HUD        2
-#define TIMER_MUSIC_SHOW     3
-#define TIMER_SPLASH_ANIM    4
-#define TIMER_MUSIC_PP_ANIM  5
+#define WM_APP_CONNECTING     (WM_APP + 7)
+#define WM_APP_URL_STOP_MORPH (WM_APP + 8)
+#define TIMER_URL_HUD         2
+#define TIMER_MUSIC_SHOW      3
+#define TIMER_SPLASH_ANIM     4
+#define TIMER_MUSIC_PP_ANIM   5
+#define TIMER_MORPH_ANIM      6
 extern "C" int music_ui_play_anim_active(void);
 #define WM_APP_TRAY          (WM_APP + 10)
 
@@ -73,6 +75,7 @@ enum DisplayMode {
 };
 
 static const char *g_hlsl =
+    "cbuffer FadeCB : register(b0) { float fade_alpha; float3 _pad; };\n"
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VSOut vs_main(uint id : SV_VertexID) {\n"
     "    VSOut o;\n"
@@ -84,7 +87,8 @@ static const char *g_hlsl =
     "Texture2D tex0 : register(t0);\n"
     "SamplerState smp0 : register(s0);\n"
     "float4 ps_main(VSOut i) : SV_Target {\n"
-    "    return tex0.Sample(smp0, i.uv);\n"
+    "    float4 c = tex0.Sample(smp0, i.uv);\n"
+    "    return float4(c.rgb * fade_alpha, c.a * fade_alpha);\n"
     "}\n";
 
 struct VideoState {
@@ -139,6 +143,15 @@ struct VideoState {
     ID3D11Texture2D *hud_tex;
     ID3D11ShaderResourceView *hud_srv;
     ID3D11BlendState *blend_premul;
+    ID3D11Buffer *fade_cb;
+    float fade_alpha;
+    int morph_state;
+    int morph_to_music;
+    double morph_start_s;
+    RECT morph_from_rc;
+    RECT morph_to_rc;
+    RECT splash_cur_rc;
+    volatile LONG url_stop_pending;
     uint8_t *hud_bgra;
     int url_hud_timer_on;
     int hud_tex_w;
@@ -315,6 +328,18 @@ static int d3d_init(HWND hwnd) {
     rd.DepthClipEnable = TRUE;
     if (FAILED(g_v.device->CreateRasterizerState(&rd, &g_v.rast))) return -1;
 
+    D3D11_BUFFER_DESC cbd;
+    memset(&cbd, 0, sizeof(cbd));
+    cbd.ByteWidth = 16;
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    float init_cb[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    D3D11_SUBRESOURCE_DATA init_sd;
+    memset(&init_sd, 0, sizeof(init_sd));
+    init_sd.pSysMem = init_cb;
+    g_v.device->CreateBuffer(&cbd, &init_sd, &g_v.fade_cb);
+    g_v.fade_alpha = 1.0f;
+
     return 0;
 }
 
@@ -324,6 +349,7 @@ static void d3d_cleanup(void) {
     safe_release(g_v.hud_srv);
     safe_release(g_v.hud_tex);
     safe_release(g_v.blend_premul);
+    safe_release(g_v.fade_cb);
     free(g_v.hud_bgra);
     g_v.hud_bgra = NULL;
     safe_release(g_v.rast);
@@ -349,6 +375,10 @@ static void get_non_client_size(HWND hwnd, int *out_w, int *out_h) {
 
 static void d3d_render(void);
 static void apply_topmost(HWND hwnd);
+static void toggle_fullscreen(HWND hwnd);
+static void refresh_music_frame_locked(void);
+static void update_music_timer(HWND hwnd);
+static int  calc_content_window_rect(HWND hwnd, int content_w, int content_h, int is_music, RECT *out_rc);
 
 static double splash_qpc_sec(void) {
     static LARGE_INTEGER freq = {};
@@ -651,28 +681,41 @@ static void splash_build_icon_cache(HINSTANCE hinst) {
     }
 }
 
+static int has_saved_win_pos(void) {
+    return (g_v.cfg.win_cx > -32000 && g_v.cfg.win_cx < 32000 &&
+            g_v.cfg.win_cy > -32000 && g_v.cfg.win_cy < 32000) ? 1 : 0;
+}
+
 static RECT splash_calc_home_rect(HWND main_hwnd) {
-    HMONITOR mon = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR mon = NULL;
+    if (has_saved_win_pos()) {
+        POINT pt = { g_v.cfg.win_cx, g_v.cfg.win_cy };
+        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    } else {
+        mon = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    }
     MONITORINFO mi;
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
     int ww = mi.rcWork.right - mi.rcWork.left;
     int wh = mi.rcWork.bottom - mi.rcWork.top;
     const int side = 240;
-    RECT r;
-    r.left   = mi.rcWork.left + (ww - side) / 2;
-    r.top    = mi.rcWork.top  + (wh - side) / 2;
-    r.right  = r.left + side;
-    r.bottom = r.top  + side;
+    int x = has_saved_win_pos() ? (g_v.cfg.win_cx - side / 2) : (mi.rcWork.left + (ww - side) / 2);
+    int y = has_saved_win_pos() ? (g_v.cfg.win_cy - side / 2) : (mi.rcWork.top  + (wh - side) / 2);
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top)  y = mi.rcWork.top;
+    if (x + side > mi.rcWork.right)  x = mi.rcWork.right  - side;
+    if (y + side > mi.rcWork.bottom) y = mi.rcWork.bottom - side;
+    RECT r = { x, y, x + side, y + side };
     return r;
 }
 
 static void splash_draw_spinner_in_monitor(uint32_t *dst, int stride, int cw, int ch, float alpha, double spinner_sec) {
     if (alpha <= 0.02f || cw < 64 || ch < 64) return;
-    /* Centro geometrico exacto del interior negro del monitor: (121 + 271) / 2 / 480 = 0.408333 */
+    /* Centro geometrico exacto de toda la ventanita de carga (240x240) */
     float sc = (float)cw / 240.0f;
     float cx = (float)cw * 0.5f;
-    float cy = (float)ch * 0.408333f;
+    float cy = (float)ch * 0.5f;
 
     Gdiplus::Bitmap bmp(cw, ch, stride * 4, PixelFormat32bppPARGB, (BYTE *)dst);
     Gdiplus::Graphics g(&bmp);
@@ -913,8 +956,41 @@ static void splash_hide_now(HWND main_hwnd) {
 static void splash_show_loading(HWND main_hwnd) {
     if (!main_hwnd || !g_v.splash_hwnd) return;
     splash_disable_dwm_transitions(main_hwnd);
-    if (IsWindowVisible(main_hwnd) || g_v.splash_state != 0) return;
+    if (g_v.morph_state != 0) {
+        KillTimer(main_hwnd, TIMER_MORPH_ANIM);
+        g_v.morph_state = 0;
+        g_v.fade_alpha = 1.0f;
+    }
+    if (g_v.splash_state != 0) return;
+
+    if (IsWindowVisible(main_hwnd)) {
+        if (g_v.is_fullscreen) toggle_fullscreen(main_hwnd);
+        RECT from_rc;
+        GetWindowRect(main_hwnd, &from_rc);
+        g_v.splash_from_rc = from_rc;
+        g_v.splash_cur_rc = from_rc;
+        g_v.splash_to_rc = splash_calc_home_rect(main_hwnd);
+        g_v.splash_start_s = splash_qpc_sec();
+        g_v.splash_anim_s = g_v.splash_start_s;
+        g_v.splash_last_render_s = 0.0;
+        g_v.splash_state = 3; /* Encoger ventana actual hasta el cuadradito de carga */
+        g_v.splash_revealed = 0;
+
+        splash_set_hi_timer(1);
+        splash_render_fast(from_rc, 8.0f, 1.0f, 0.0f, 1.12f, 1.0f, 0, 0.0);
+        ShowWindow(g_v.splash_hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(g_v.splash_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ShowWindow(main_hwnd, SW_HIDE);
+        safe_release(g_v.video_srv);
+        safe_release(g_v.video_tex);
+        g_v.tex_w = 0;
+        g_v.tex_h = 0;
+        SetTimer(main_hwnd, TIMER_SPLASH_ANIM, 8, NULL);
+        return;
+    }
+
     g_v.splash_from_rc = splash_calc_home_rect(main_hwnd);
+    g_v.splash_cur_rc = g_v.splash_from_rc;
     g_v.splash_start_s = splash_qpc_sec();
     g_v.splash_last_render_s = 0.0;
     g_v.splash_state = 1;
@@ -945,8 +1021,12 @@ static void splash_begin_expand(HWND main_hwnd) {
         g_v.splash_to_rc = to_rc;
         return;
     }
-    if (g_v.splash_state == 0) {
+    if (g_v.splash_state == 3) {
+        /* Video cargo rapido durante el encogimiento: expandir directo desde la posicion actual */
+        g_v.splash_from_rc = g_v.splash_cur_rc;
+    } else if (g_v.splash_state == 0) {
         g_v.splash_from_rc = splash_calc_home_rect(main_hwnd);
+        g_v.splash_cur_rc = g_v.splash_from_rc;
         g_v.splash_start_s = splash_qpc_sec();
         splash_set_hi_timer(1);
         splash_render_fast(g_v.splash_from_rc, 54.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1, 0.0);
@@ -972,12 +1052,43 @@ static void splash_on_timer(HWND main_hwnd) {
     }
     g_v.splash_last_render_s = now;
 
+    if (g_v.splash_state == 3) {
+        double dt = now - g_v.splash_anim_s;
+        const double shrink_dur = 0.34;
+        float te = (dt < shrink_dur) ? (float)(dt / shrink_dur) : 1.0f;
+        float e = 1.0f - powf(1.0f - te, 3.0f);
+
+        RECT cur;
+        cur.left   = (LONG)lround(g_v.splash_from_rc.left   + (g_v.splash_to_rc.left   - g_v.splash_from_rc.left)   * e);
+        cur.top    = (LONG)lround(g_v.splash_from_rc.top    + (g_v.splash_to_rc.top    - g_v.splash_from_rc.top)    * e);
+        cur.right  = (LONG)lround(g_v.splash_from_rc.right  + (g_v.splash_to_rc.right  - g_v.splash_from_rc.right)  * e);
+        cur.bottom = (LONG)lround(g_v.splash_from_rc.bottom + (g_v.splash_to_rc.bottom - g_v.splash_from_rc.bottom) * e);
+        g_v.splash_cur_rc = cur;
+
+        float rad = 8.0f + (54.0f - 8.0f) * e;
+        float bm_t = te / 0.65f;
+        if (bm_t > 1.0f) bm_t = 1.0f;
+        float black_mix = 1.0f - (bm_t * bm_t * (3.0f - 2.0f * bm_t));
+        float glyph_a = (te > 0.32f) ? ((te - 0.32f) / 0.68f) : 0.0f;
+        if (glyph_a > 1.0f) glyph_a = 1.0f;
+        float glyph_sc = 1.12f - 0.12f * glyph_a;
+
+        splash_render_fast(cur, rad, 1.0f, glyph_a, glyph_sc, black_mix, glyph_a > 0.25f ? 1 : 0, now - g_v.splash_start_s);
+        if (dt >= shrink_dur) {
+            g_v.splash_from_rc = g_v.splash_to_rc;
+            g_v.splash_cur_rc = g_v.splash_to_rc;
+            g_v.splash_state = 1;
+        }
+        return;
+    }
+
     if (g_v.splash_state == 1) {
         double dt = now - g_v.splash_start_s;
         if (dt > 20.0) {
             splash_hide_now(main_hwnd);
             return;
         }
+        g_v.splash_cur_rc = g_v.splash_from_rc;
         splash_render_fast(g_v.splash_from_rc, 54.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1, dt);
     } else if (g_v.splash_state == 2) {
         double dt = now - g_v.splash_anim_s;
@@ -1034,10 +1145,16 @@ static LRESULT CALLBACK splash_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static void resize_window_to_content(HWND hwnd, int content_w, int content_h, int is_music) {
-    if (content_w <= 0 || content_h <= 0 || g_v.is_fullscreen || IsZoomed(hwnd)) return;
+static int calc_content_window_rect(HWND hwnd, int content_w, int content_h, int is_music, RECT *out_rc) {
+    if (!hwnd || !out_rc || content_w <= 0 || content_h <= 0) return 0;
 
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR mon = NULL;
+    if (has_saved_win_pos()) {
+        POINT pt = { g_v.cfg.win_cx, g_v.cfg.win_cy };
+        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    } else {
+        mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    }
     MONITORINFO mi;
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
@@ -1077,10 +1194,127 @@ static void resize_window_to_content(HWND hwnd, int content_w, int content_h, in
     get_non_client_size(hwnd, &nc_w, &nc_h);
     int win_w = target_cw + nc_w;
     int win_h = target_ch + nc_h;
-    int x = mi.rcWork.left + (work_w - win_w) / 2;
-    int y = mi.rcWork.top + (work_h - win_h) / 2;
+    int x = has_saved_win_pos() ? (g_v.cfg.win_cx - win_w / 2) : (mi.rcWork.left + (work_w - win_w) / 2);
+    int y = has_saved_win_pos() ? (g_v.cfg.win_cy - win_h / 2) : (mi.rcWork.top + (work_h - win_h) / 2);
+    if (x + win_w > mi.rcWork.right)  x = mi.rcWork.right  - win_w;
+    if (y + win_h > mi.rcWork.bottom) y = mi.rcWork.bottom - win_h;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top)  y = mi.rcWork.top;
 
-    SetWindowPos(hwnd, NULL, x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+    out_rc->left = x;
+    out_rc->top = y;
+    out_rc->right = x + win_w;
+    out_rc->bottom = y + win_h;
+    return 1;
+}
+
+static void resize_window_to_content(HWND hwnd, int content_w, int content_h, int is_music) {
+    if (content_w <= 0 || content_h <= 0 || g_v.is_fullscreen || IsZoomed(hwnd)) return;
+    RECT rc;
+    if (calc_content_window_rect(hwnd, content_w, content_h, is_music, &rc)) {
+        SetWindowPos(hwnd, NULL, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static void morph_cancel_now(HWND hwnd) {
+    if (hwnd) KillTimer(hwnd, TIMER_MORPH_ANIM);
+    if (g_v.morph_state != 0) {
+        g_v.morph_state = 0;
+        g_v.morph_to_music = 0;
+        g_v.fade_alpha = 1.0f;
+        if (g_v.splash_state == 0) splash_set_hi_timer(0);
+    }
+}
+
+static void morph_on_timer(HWND hwnd) {
+    if (!hwnd || g_v.morph_state == 0) {
+        if (hwnd) KillTimer(hwnd, TIMER_MORPH_ANIM);
+        return;
+    }
+    double now = splash_qpc_sec();
+    double dt = now - g_v.morph_start_s;
+
+    if (g_v.morph_state == 1) {
+        /* Fase 1: fade a negro del video */
+        const double fade_out_dur = 0.18;
+        float t = (dt < fade_out_dur) ? (float)(dt / fade_out_dur) : 1.0f;
+        g_v.fade_alpha = 1.0f - (t * t * (3.0f - 2.0f * t));
+        d3d_render();
+        if (dt >= fade_out_dur) {
+            g_v.fade_alpha = 0.0f;
+            d3d_render();
+            if (g_v.is_fullscreen) toggle_fullscreen(hwnd);
+            if (g_v.morph_to_music) {
+                GetWindowRect(hwnd, &g_v.morph_from_rc);
+                calc_content_window_rect(hwnd, MUSIC_UI_W, MUSIC_UI_H, 1, &g_v.morph_to_rc);
+                g_v.morph_state = 2;
+                g_v.morph_start_s = now;
+            } else {
+                g_v.morph_state = 4; /* Espera breve en negro: solo vuelve a Musica si retoma audio */
+                g_v.morph_start_s = now;
+            }
+        }
+    } else if (g_v.morph_state == 2) {
+        /* Fase 2: redimensionar suavemente en negro al tamano de Musica */
+        const double res_dur = 0.30;
+        float t = (dt < res_dur) ? (float)(dt / res_dur) : 1.0f;
+        float e = (t < 0.5f) ? (4.0f * t * t * t) : (1.0f - powf(-2.0f * t + 2.0f, 3.0f) * 0.5f);
+        RECT cur;
+        cur.left   = (LONG)lround(g_v.morph_from_rc.left   + (g_v.morph_to_rc.left   - g_v.morph_from_rc.left)   * e);
+        cur.top    = (LONG)lround(g_v.morph_from_rc.top    + (g_v.morph_to_rc.top    - g_v.morph_from_rc.top)    * e);
+        cur.right  = (LONG)lround(g_v.morph_from_rc.right  + (g_v.morph_to_rc.right  - g_v.morph_from_rc.right)  * e);
+        cur.bottom = (LONG)lround(g_v.morph_from_rc.bottom + (g_v.morph_to_rc.bottom - g_v.morph_from_rc.bottom) * e);
+        g_v.fade_alpha = 0.0f;
+        SetWindowPos(hwnd, NULL, cur.left, cur.top, cur.right - cur.left, cur.bottom - cur.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (dt >= res_dur) {
+            SetWindowPos(hwnd, NULL, g_v.morph_to_rc.left, g_v.morph_to_rc.top,
+                         g_v.morph_to_rc.right - g_v.morph_to_rc.left,
+                         g_v.morph_to_rc.bottom - g_v.morph_to_rc.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            InterlockedExchange(&g_v.mode, MODE_MUSIC);
+            g_v.music_shown_this_session = 1;
+            music_ui_set_playing_state(audio_is_playing_recent(), 0);
+            refresh_music_frame_locked();
+            g_v.morph_state = 3;
+            g_v.morph_start_s = now;
+            update_music_timer(hwnd);
+        }
+    } else if (g_v.morph_state == 3) {
+        /* Fase 3: fade in de la vista de Musica */
+        const double fade_in_dur = 0.22;
+        float t = (dt < fade_in_dur) ? (float)(dt / fade_in_dur) : 1.0f;
+        g_v.fade_alpha = t * t * (3.0f - 2.0f * t);
+        refresh_music_frame_locked();
+        d3d_render();
+        if (dt >= fade_in_dur) {
+            g_v.fade_alpha = 1.0f;
+            g_v.morph_state = 0;
+            g_v.morph_to_music = 0;
+            KillTimer(hwnd, TIMER_MORPH_ANIM);
+            if (g_v.splash_state == 0) splash_set_hi_timer(0);
+            d3d_render();
+        }
+    } else if (g_v.morph_state == 4) {
+        /* Espera breve en negro antes de ocultar si no vuelve a sonar musica */
+        g_v.fade_alpha = 0.0f;
+        if (g_v.morph_to_music) {
+            GetWindowRect(hwnd, &g_v.morph_from_rc);
+            calc_content_window_rect(hwnd, MUSIC_UI_W, MUSIC_UI_H, 1, &g_v.morph_to_rc);
+            g_v.morph_state = 2;
+            g_v.morph_start_s = now;
+            return;
+        }
+        if (dt >= 0.65) {
+            morph_cancel_now(hwnd);
+            g_v.music_shown_this_session = 0;
+            g_v.music_show_deadline_ms = 0;
+            ShowWindow(hwnd, SW_HIDE);
+            safe_release(g_v.video_srv);
+            safe_release(g_v.video_tex);
+            g_v.tex_w = 0;
+            g_v.tex_h = 0;
+        }
+    }
 }
 
 static void enforce_aspect_ratio_on_sizing(HWND hwnd, WPARAM edge, RECT *r) {
@@ -1238,7 +1472,7 @@ static void d3d_render(void) {
     }
     LeaveCriticalSection(&g_v.frame_lock);
 
-    if (size_changed) {
+    if (size_changed && g_v.morph_state == 0) {
         if (!is_music) {
             printf("[VIDEO] Resolucion recibida: %dx%d\n", new_w, new_h);
             fflush(stdout);
@@ -1277,7 +1511,16 @@ static void d3d_render(void) {
     g_v.ctx->OMSetRenderTargets(1, &g_v.rtv, NULL);
     g_v.ctx->ClearRenderTargetView(g_v.rtv, clear);
 
-    if (g_v.video_srv && g_v.tex_w > 0 && g_v.tex_h > 0 && g_v.client_w > 0 && g_v.client_h > 0) {
+    float fa = g_v.fade_alpha;
+    if (fa < 0.0f) fa = 0.0f;
+    if (fa > 1.0f) fa = 1.0f;
+    if (g_v.fade_cb) {
+        float cb_data[4] = { fa, 0.0f, 0.0f, 0.0f };
+        g_v.ctx->UpdateSubresource(g_v.fade_cb, 0, NULL, cb_data, 0, 0);
+        g_v.ctx->PSSetConstantBuffers(0, 1, &g_v.fade_cb);
+    }
+
+    if (fa > 0.002f && g_v.video_srv && g_v.tex_w > 0 && g_v.tex_h > 0 && g_v.client_w > 0 && g_v.client_h > 0) {
         double src_ar = (double)g_v.tex_w / (double)g_v.tex_h;
         double dst_ar = (double)g_v.client_w / (double)g_v.client_h;
         float vp_w, vp_h, vp_x, vp_y;
@@ -1315,7 +1558,7 @@ static void d3d_render(void) {
         g_v.ctx->Draw(3, 0);
     }
 
-    if (g_v.mode == MODE_URL_VIDEO && g_v.client_w > 0 && g_v.client_h > 0) {
+    if (g_v.mode == MODE_URL_VIDEO && fa > 0.002f && g_v.morph_state == 0 && g_v.client_w > 0 && g_v.client_h > 0) {
         if (!g_v.blend_premul && g_v.device) {
             D3D11_BLEND_DESC bd;
             memset(&bd, 0, sizeof(bd));
@@ -1484,6 +1727,9 @@ static void handle_music_up(HWND hwnd, int mx, int my) {
     int act = music_ui_on_mouse_up(vx, vy, &offset_changed, &vol_steps);
 
     if (act == MUSIC_ACT_PREV) {
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
         dacp_send_command_async("previtem");
     } else if (act == MUSIC_ACT_PLAYPAUSE) {
         music_ui_toggle_play_optimistic();
@@ -1492,13 +1738,16 @@ static void handle_music_up(HWND hwnd, int mx, int my) {
         update_music_timer(hwnd);
         dacp_send_command_async("playpause");
     } else if (act == MUSIC_ACT_NEXT) {
+        refresh_music_frame_locked();
+        d3d_render();
+        update_music_timer(hwnd);
         dacp_send_command_async("nextitem");
     } else if (act == MUSIC_ACT_VOLUME) {
         float vf = music_ui_get_volume_frac();
         audio_set_volume_linear(vf);
-        if (vol_steps != 0) dacp_send_volume_steps_async(vol_steps);
         int pct = (int)lround(vf * 100.0f);
         if (g_v.cfg.volume_pct != pct) { g_v.cfg.volume_pct = pct; if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg); }
+        if (vol_steps != 0) dacp_set_pending_volume_steps(vol_steps);
         refresh_music_frame_locked();
         d3d_render();
         update_music_timer(hwnd);
@@ -1626,8 +1875,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_MUSIC_REDRAW:
+            if (g_v.splash_state != 0 || url_player_is_active()) return 0;
+            if (g_v.url_stop_pending || g_v.morph_state == 1 || g_v.morph_state == 2) {
+                g_v.morph_to_music = 1;
+                return 0;
+            }
+            if (g_v.morph_state == 4) {
+                g_v.morph_to_music = 1;
+                GetWindowRect(hwnd, &g_v.morph_from_rc);
+                calc_content_window_rect(hwnd, MUSIC_UI_W, MUSIC_UI_H, 1, &g_v.morph_to_rc);
+                g_v.morph_state = 2;
+                g_v.morph_start_s = splash_qpc_sec();
+                return 0;
+            }
             if (g_v.mode == MODE_MUSIC) {
                 if (!g_v.music_shown_this_session && !IsWindowVisible(hwnd)) {
+                    int hm = 0, ha = 0;
+                    music_ui_has_content(&hm, &ha);
+                    if (hm) InterlockedExchange(&g_v.music_has_meta, 1);
+                    if (ha) InterlockedExchange(&g_v.music_has_art, 1);
                     ULONGLONG now_ms = GetTickCount64();
                     if (g_v.music_show_deadline_ms == 0) {
                         g_v.music_show_deadline_ms = now_ms + 750;
@@ -1657,7 +1923,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
-            if (wp == TIMER_MUSIC_TICK && g_v.mode == MODE_MUSIC && IsWindowVisible(hwnd)) {
+            if (wp == TIMER_MORPH_ANIM) {
+                morph_on_timer(hwnd);
+            } else if (wp == TIMER_MUSIC_TICK && g_v.mode == MODE_MUSIC && IsWindowVisible(hwnd) && g_v.morph_state == 0) {
                 music_ui_set_playing_state(audio_is_playing_recent(), 0);
                 refresh_music_frame_locked();
                 d3d_render();
@@ -1687,10 +1955,59 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_CONNECTING:
+            InterlockedExchange(&g_v.url_stop_pending, 0);
+            g_v.morph_to_music = 0;
+            g_v.music_shown_this_session = 0;
+            g_v.music_show_deadline_ms = 0;
             splash_show_loading(hwnd);
             return 0;
 
+        case WM_APP_URL_STOP_MORPH:
+            InterlockedExchange(&g_v.url_stop_pending, 0);
+            KillTimer(hwnd, TIMER_URL_HUD);
+            g_v.url_hud_timer_on = 0;
+            g_v.hover_hand = 0;
+            g_v.drag_active = 0;
+            if (url_player_is_active()) return 0;
+            if (g_v.splash_state != 0) {
+                if (g_v.morph_to_music) {
+                    g_v.morph_to_music = 0;
+                    InterlockedExchange(&g_v.mode, MODE_MUSIC);
+                    g_v.music_shown_this_session = 1;
+                    g_v.fade_alpha = 1.0f;
+                    refresh_music_frame_locked();
+                    RECT mrc;
+                    if (calc_content_window_rect(hwnd, MUSIC_UI_W, MUSIC_UI_H, 1, &mrc)) {
+                        SetWindowPos(hwnd, NULL, mrc.left, mrc.top, mrc.right - mrc.left, mrc.bottom - mrc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    splash_begin_expand(hwnd);
+                    update_music_timer(hwnd);
+                } else {
+                    g_v.music_shown_this_session = 0;
+                    g_v.music_show_deadline_ms = 0;
+                    splash_hide_now(hwnd);
+                }
+                return 0;
+            }
+            if (IsWindowVisible(hwnd)) {
+                g_v.morph_state = 1;
+                g_v.morph_start_s = splash_qpc_sec();
+                g_v.fade_alpha = 1.0f;
+                splash_set_hi_timer(1);
+                SetTimer(hwnd, TIMER_MORPH_ANIM, 8, NULL);
+            } else {
+                g_v.music_shown_this_session = 0;
+                g_v.music_show_deadline_ms = 0;
+                safe_release(g_v.video_srv);
+                safe_release(g_v.video_tex);
+                g_v.tex_w = 0;
+                g_v.tex_h = 0;
+            }
+            return 0;
+
         case WM_APP_HIDE:
+            InterlockedExchange(&g_v.url_stop_pending, 0);
+            morph_cancel_now(hwnd);
             splash_hide_now(hwnd);
             KillTimer(hwnd, TIMER_MUSIC_TICK);
             KillTimer(hwnd, TIMER_URL_HUD);
@@ -1714,6 +2031,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_QUIT:
+            morph_cancel_now(hwnd);
             splash_hide_now(hwnd);
             KillTimer(hwnd, TIMER_MUSIC_TICK);
             KillTimer(hwnd, TIMER_URL_HUD);
@@ -1726,6 +2044,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZING:
             enforce_aspect_ratio_on_sizing(hwnd, wp, (RECT *)lp);
             return TRUE;
+
+        case WM_EXITSIZEMOVE:
+            if (!g_v.is_fullscreen && !IsZoomed(hwnd) && !IsIconic(hwnd) && g_v.morph_state == 0) {
+                RECT wrc;
+                if (GetWindowRect(hwnd, &wrc)) {
+                    int cx = (wrc.left + wrc.right) / 2;
+                    int cy = (wrc.top + wrc.bottom) / 2;
+                    if (cx != g_v.cfg.win_cx || cy != g_v.cfg.win_cy) {
+                        g_v.cfg.win_cx = cx;
+                        g_v.cfg.win_cy = cy;
+                        if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg);
+                    }
+                }
+            }
+            return 0;
 
         case WM_SIZE:
             if (wp != SIZE_MINIMIZED && g_v.swapchain) {
@@ -1860,16 +2193,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     apply_topmost(hwnd);
                     if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg);
                 } else if (act == URL_HUD_VOL_BAR || act == URL_HUD_MUTE) {
-                    int old_pct = g_v.cfg.volume_pct;
-                    int pct = (int)lround(audio_get_volume_linear() * 100.0f);
+                    float vf = audio_get_volume_linear();
+                    int pct = (int)lround(vf * 100.0f);
                     if (pct < 0) pct = 0;
                     if (pct > 100) pct = 100;
                     if (g_v.cfg.volume_pct != pct) {
                         g_v.cfg.volume_pct = pct;
                         if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg);
                     }
-                    int steps = (int)lround((double)(pct - old_pct) / 6.25);
-                    if (steps != 0) dacp_send_volume_steps_async(steps);
+                    music_ui_set_local_volume_frac(vf);
+                    int cur_s = (int)lround(music_ui_get_iphone_vol_frac() * 16.0f);
+                    int tgt_s = (int)lround(vf * 16.0f);
+                    int steps = tgt_s - cur_s;
+                    if (tgt_s == 0 && cur_s > 0) steps -= 1;
+                    if (tgt_s == 16 && cur_s < 16) steps += 1;
+                    if (steps != 0) dacp_set_pending_volume_steps(steps);
                 }
                 d3d_render();
                 ensure_url_hud_timer(hwnd);
@@ -1909,7 +2247,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_v.mode == MODE_URL_VIDEO) {
                 int delta = (int)(short)HIWORD(wp);
                 if (delta != 0) {
-                    float vf = audio_get_volume_linear() + (delta > 0 ? 0.05f : -0.05f);
+                    float vf = audio_get_volume_linear() + (delta > 0 ? (1.0f / 16.0f) : -(1.0f / 16.0f));
                     if (vf < 0.0f) vf = 0.0f;
                     if (vf > 1.0f) vf = 1.0f;
                     audio_set_volume_linear(vf);
@@ -1918,6 +2256,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_v.cfg.volume_pct = pct;
                         if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg);
                     }
+                    music_ui_set_local_volume_frac(vf);
+                    int cur_s = (int)lround(music_ui_get_iphone_vol_frac() * 16.0f);
+                    int tgt_s = (int)lround(vf * 16.0f);
+                    int steps = tgt_s - cur_s;
+                    if (steps != 0) dacp_set_pending_volume_steps(steps);
                     url_player_hud_wake();
                     d3d_render();
                     ensure_url_hud_timer(hwnd);
@@ -1936,9 +2279,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (vol_steps != 0) {
                     float vf = music_ui_get_volume_frac();
                     audio_set_volume_linear(vf);
-                    dacp_send_volume_steps_async(vol_steps);
                     int pct = (int)lround(vf * 100.0f);
                     if (g_v.cfg.volume_pct != pct) { g_v.cfg.volume_pct = pct; if (g_v.on_cfg_change) g_v.on_cfg_change(&g_v.cfg); }
+                    dacp_set_pending_volume_steps(vol_steps);
                 }
                 refresh_music_frame_locked();
                 d3d_render();
@@ -1977,8 +2320,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     update_music_timer(hwnd);
                     dacp_send_command_async("playpause");
                 } else if (wp == VK_LEFT) {
+                    music_ui_trigger_skip_anim(-1);
+                    refresh_music_frame_locked();
+                    d3d_render();
+                    update_music_timer(hwnd);
                     dacp_send_command_async("previtem");
                 } else if (wp == VK_RIGHT) {
+                    music_ui_trigger_skip_anim(1);
+                    refresh_music_frame_locked();
+                    d3d_render();
+                    update_music_timer(hwnd);
                     dacp_send_command_async("nextitem");
                 } else if (wp == 'L') {
                     music_ui_toggle_lyrics();
@@ -2007,7 +2358,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_CLOSE: {
-            int was_active = (g_v.mode != MODE_IDLE || g_v.splash_state != 0);
+            int was_active = (g_v.mode != MODE_IDLE || g_v.splash_state != 0 || g_v.morph_state != 0);
+            InterlockedExchange(&g_v.url_stop_pending, 0);
+            morph_cancel_now(hwnd);
             splash_hide_now(hwnd);
             KillTimer(hwnd, TIMER_MUSIC_TICK);
             g_v.music_timer_ms = 0;
@@ -2297,13 +2650,23 @@ extern "C" void video_on_url_started(void) {
 
 extern "C" void video_on_url_stopped(void) {
     if (!g_v.hwnd) return;
+    InterlockedExchange(&g_v.url_stop_pending, 1);
     if (InterlockedCompareExchange(&g_v.mode, MODE_IDLE, MODE_URL_VIDEO) == MODE_URL_VIDEO) {
-        PostMessageW(g_v.hwnd, WM_APP_HIDE, 0, 0);
+        PostMessageW(g_v.hwnd, WM_APP_URL_STOP_MORPH, 0, 0);
+    } else {
+        InterlockedExchange(&g_v.url_stop_pending, 0);
     }
 }
 
 extern "C" void video_notify_audio_active(void) {
     if (!g_v.hwnd) return;
+    if (g_v.mode == MODE_URL_VIDEO || g_v.url_stop_pending || g_v.morph_state != 0) {
+        g_v.morph_to_music = 1;
+        if (g_v.morph_state == 4) {
+            PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+        }
+        return;
+    }
     if (InterlockedCompareExchange(&g_v.mode, MODE_MUSIC, MODE_IDLE) == MODE_IDLE) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
@@ -2313,8 +2676,10 @@ extern "C" int video_on_music_metadata(const char *title, const char *artist, co
     int changed = music_ui_set_metadata(title, artist, album);
     if ((title && title[0]) || (artist && artist[0])) InterlockedExchange(&g_v.music_has_meta, 1);
     if (!g_v.hwnd) return changed;
-    if (g_v.mode != MODE_VIDEO && (changed || g_v.mode == MODE_IDLE)) {
-        InterlockedExchange(&g_v.mode, MODE_MUSIC);
+    if (g_v.mode == MODE_URL_VIDEO || g_v.url_stop_pending || g_v.morph_state != 0) {
+        return changed;
+    }
+    if (g_v.mode == MODE_MUSIC && changed) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
     return changed;
@@ -2322,6 +2687,7 @@ extern "C" int video_on_music_metadata(const char *title, const char *artist, co
 
 extern "C" void video_on_connecting(void) {
     if (g_v.hwnd) {
+        InterlockedExchange(&g_v.mode, MODE_URL_VIDEO);
         PostMessageW(g_v.hwnd, WM_APP_CONNECTING, 0, 0);
     }
 }
@@ -2329,8 +2695,10 @@ extern "C" void video_on_music_coverart(const uint8_t *bytes, int len) {
     music_ui_set_coverart(bytes, len);
     if (bytes && len > 0) InterlockedExchange(&g_v.music_has_art, 1);
     if (!g_v.hwnd) return;
-    if (g_v.mode != MODE_VIDEO) {
-        InterlockedExchange(&g_v.mode, MODE_MUSIC);
+    if (g_v.mode == MODE_URL_VIDEO || g_v.url_stop_pending || g_v.morph_state != 0) {
+        return;
+    }
+    if (g_v.mode == MODE_MUSIC) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
 }
@@ -2350,8 +2718,27 @@ extern "C" void video_on_music_volume(float frac) {
     }
 }
 
+extern "C" void video_on_music_volume_local(float frac) {
+    music_ui_set_local_volume_frac(frac);
+    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
+        PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+    }
+}
+
+extern "C" void video_on_iphone_volume_report(float frac) {
+    music_ui_report_iphone_volume(frac);
+}
+
+extern "C" int video_is_idle(void) {
+    return (g_v.mode == MODE_IDLE && !g_v.url_stop_pending && g_v.morph_state == 0) ? 1 : 0;
+}
+
+extern "C" int video_wants_music_wakeup(void) {
+    return (g_v.mode == MODE_IDLE || g_v.url_stop_pending || g_v.morph_state == 1 || g_v.morph_state == 4) ? 1 : 0;
+}
+
 extern "C" void video_on_music_paused(void) {
-    music_ui_set_playing_state(0, 1);
+    music_ui_set_playing_state(0, 0);
     if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
@@ -2359,7 +2746,18 @@ extern "C" void video_on_music_paused(void) {
 
 extern "C" void video_on_music_resumed(void) {
     music_ui_set_playing_state(1, 0);
-    if (g_v.hwnd && g_v.mode == MODE_MUSIC) {
+    if (!g_v.hwnd) return;
+    if (g_v.mode == MODE_URL_VIDEO || g_v.url_stop_pending || g_v.morph_state != 0) {
+        g_v.morph_to_music = 1;
+        if (g_v.morph_state == 4) {
+            PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
+        }
+        return;
+    }
+    if (g_v.mode == MODE_IDLE && music_ui_has_content(NULL, NULL)) {
+        InterlockedCompareExchange(&g_v.mode, MODE_MUSIC, MODE_IDLE);
+    }
+    if (g_v.mode == MODE_MUSIC) {
         PostMessageW(g_v.hwnd, WM_APP_MUSIC_REDRAW, 0, 0);
     }
 }

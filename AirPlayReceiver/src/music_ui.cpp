@@ -18,8 +18,10 @@ using std::max;
 #include "url_player.h"
 #include "lyrics_client.h"
 
-#define PILL_MIN_MS (-1000.0f)
-#define PILL_MAX_MS (5000.0f)
+#define PILL_BASE_MS (2200.0f)
+#define PILL_SPAN_MS (3000.0f)
+#define PILL_MIN_MS  (PILL_BASE_MS - PILL_SPAN_MS)
+#define PILL_MAX_MS  (PILL_BASE_MS + PILL_SPAN_MS)
 
 enum MusicView {
     VIEW_PLAYER = 0,
@@ -64,6 +66,8 @@ struct MusicState {
     ULONGLONG track_changed_ms;
     ULONGLONG optimistic_until_ms;
     ULONGLONG vol_lock_until_ms;
+    ULONGLONG pause_pending_since_ms;
+    ULONGLONG skip_grace_until_ms;
     int is_playing;
 
     int view_mode;
@@ -77,6 +81,14 @@ struct MusicState {
     float cover_play_vel;
     float lyrics_alpha;
     float queue_alpha;
+
+    /* Animacion Apple Music para botones Anterior / Siguiente */
+    float prev_anim_t;
+    int   prev_anim_on;
+    float prev_flash;
+    float next_anim_t;
+    int   next_anim_on;
+    float next_flash;
 
     /* Barra de volumen interactiva sincronizada por pasos de 1/16 con iOS */
     float volume_frac;
@@ -430,7 +442,10 @@ static int pill_offset_from_y(float vy) {
     float top = 263.0f;
     float bot = 493.0f;
     float frac = 1.0f - clamp_f((vy - top) / (bot - top), 0.0f, 1.0f);
-    int ms = (int)lround((PILL_MIN_MS + frac * (PILL_MAX_MS - PILL_MIN_MS)) / 50.0f) * 50;
+    float raw_ms = PILL_MIN_MS + frac * (PILL_MAX_MS - PILL_MIN_MS);
+    /* Imantacion suave al centro exacto 0.0s (2200 ms) */
+    if (fabsf(raw_ms - PILL_BASE_MS) < 70.0f) return (int)PILL_BASE_MS;
+    int ms = (int)lround(raw_ms / 50.0f) * 50;
     if (ms < (int)PILL_MIN_MS) ms = (int)PILL_MIN_MS;
     if (ms > (int)PILL_MAX_MS) ms = (int)PILL_MAX_MS;
     return ms;
@@ -472,36 +487,62 @@ static int hit_test_control_locked(float vx, float vy) {
     return MUSIC_ACT_NONE;
 }
 
-static void draw_prev_icon(Gdiplus::Graphics &g, float cx, float cy, Gdiplus::Color col) {
-    Gdiplus::SolidBrush br(col);
-    Gdiplus::PointF t1[3] = {
-        Gdiplus::PointF(cx - 24.0f, cy),
-        Gdiplus::PointF(cx - 2.0f,  cy - 14.0f),
-        Gdiplus::PointF(cx - 2.0f,  cy + 14.0f)
+static void draw_skip_tri(Gdiplus::Graphics &g, float x, float y, int dir, float sc, float alpha_mul, Gdiplus::Color base_col) {
+    if (sc <= 0.02f || alpha_mul <= 0.02f) return;
+    int a = (int)lround((float)base_col.GetA() * clamp_f(alpha_mul, 0.0f, 1.0f));
+    if (a <= 0) return;
+    if (a > 255) a = 255;
+    Gdiplus::Color c((BYTE)a, base_col.GetR(), base_col.GetG(), base_col.GetB());
+    float d = (dir >= 0) ? 1.0f : -1.0f;
+    Gdiplus::PointF pts[3] = {
+        Gdiplus::PointF(x - 9.4f * d * sc, y - 12.2f * sc),
+        Gdiplus::PointF(x + 9.4f * d * sc, y),
+        Gdiplus::PointF(x - 9.4f * d * sc, y + 12.2f * sc)
     };
-    Gdiplus::PointF t2[3] = {
-        Gdiplus::PointF(cx - 2.0f,  cy),
-        Gdiplus::PointF(cx + 20.0f, cy - 14.0f),
-        Gdiplus::PointF(cx + 20.0f, cy + 14.0f)
-    };
-    g.FillPolygon(&br, t1, 3);
-    g.FillPolygon(&br, t2, 3);
+    Gdiplus::SolidBrush br(c);
+    g.FillPolygon(&br, pts, 3);
+    float pw = 3.2f * sc;
+    if (pw >= 0.45f) {
+        Gdiplus::Pen pen(c, pw);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPolygon(&pen, pts, 3);
+    }
 }
 
-static void draw_next_icon(Gdiplus::Graphics &g, float cx, float cy, Gdiplus::Color col) {
-    Gdiplus::SolidBrush br(col);
-    Gdiplus::PointF t1[3] = {
-        Gdiplus::PointF(cx - 20.0f, cy - 14.0f),
-        Gdiplus::PointF(cx + 2.0f,  cy),
-        Gdiplus::PointF(cx - 20.0f, cy + 14.0f)
-    };
-    Gdiplus::PointF t2[3] = {
-        Gdiplus::PointF(cx + 2.0f,  cy - 14.0f),
-        Gdiplus::PointF(cx + 24.0f, cy),
-        Gdiplus::PointF(cx + 2.0f,  cy + 14.0f)
-    };
-    g.FillPolygon(&br, t1, 3);
-    g.FillPolygon(&br, t2, 3);
+static void draw_prev_icon(Gdiplus::Graphics &g, float cx, float cy, float anim_t, int anim_on, Gdiplus::Color col) {
+    float slot_l = cx - 13.0f;
+    float slot_r = cx + 9.0f;
+    if (!anim_on || anim_t >= 0.999f) {
+        draw_skip_tri(g, slot_l, cy, -1, 1.0f, 1.0f, col);
+        draw_skip_tri(g, slot_r, cy, -1, 1.0f, 1.0f, col);
+        return;
+    }
+    float t = clamp_f(anim_t, 0.0f, 1.0f);
+    float p = 1.0f - powf(1.0f - t, 3.0f);
+    /* Triangulo que sale por la izquierda encogiendose y desvaneciendose */
+    draw_skip_tri(g, slot_l - 15.0f * p, cy, -1, powf(1.0f - p, 1.15f), clamp_f(1.0f - p * 1.30f, 0.0f, 1.0f), col);
+    /* Triangulo central deslizandose de derecha a izquierda */
+    draw_skip_tri(g, slot_r - 22.0f * p, cy, -1, 1.0f, 1.0f, col);
+    /* Triangulo nuevo apareciendo y creciendo desde la derecha */
+    draw_skip_tri(g, (slot_r + 15.0f) - 15.0f * p, cy, -1, powf(p, 0.72f), clamp_f(p * 1.40f, 0.0f, 1.0f), col);
+}
+
+static void draw_next_icon(Gdiplus::Graphics &g, float cx, float cy, float anim_t, int anim_on, Gdiplus::Color col) {
+    float slot0 = cx - 9.0f;
+    float slot1 = cx + 13.0f;
+    if (!anim_on || anim_t >= 0.999f) {
+        draw_skip_tri(g, slot0, cy, 1, 1.0f, 1.0f, col);
+        draw_skip_tri(g, slot1, cy, 1, 1.0f, 1.0f, col);
+        return;
+    }
+    float t = clamp_f(anim_t, 0.0f, 1.0f);
+    float p = 1.0f - powf(1.0f - t, 3.0f);
+    /* Triangulo nuevo apareciendo y creciendo desde la izquierda */
+    draw_skip_tri(g, (slot0 - 15.0f) + 15.0f * p, cy, 1, powf(p, 0.72f), clamp_f(p * 1.40f, 0.0f, 1.0f), col);
+    /* Triangulo central deslizandose de izquierda a derecha */
+    draw_skip_tri(g, slot0 + 22.0f * p, cy, 1, 1.0f, 1.0f, col);
+    /* Triangulo que sale por la derecha encogiendose y desvaneciendose */
+    draw_skip_tri(g, slot1 + 15.0f * p, cy, 1, powf(1.0f - p, 1.15f), clamp_f(1.0f - p * 1.30f, 0.0f, 1.0f), col);
 }
 
 static float  g_mpp_val = 0.0f;
@@ -807,12 +848,19 @@ static void draw_offset_pill(Gdiplus::Graphics &g, int w, float alpha_mul, const
     }
 
     if (e > 0.12f) {
+        /* Marca sutil en el centro exacto indicando 0.0s (referencia 2.2s) */
+        float mid_y = py + ph * 0.5f;
+        Gdiplus::Pen mid_pen(Gdiplus::Color((BYTE)(125.0f * e * alpha_mul), 20, 20, 24), 1.6f);
+        g.DrawLine(&mid_pen, px + 5.0f, mid_y, px + pw - 5.0f, mid_y);
+
         Gdiplus::Pen rim(Gdiplus::Color((BYTE)(55.0f * e * alpha_mul), 255, 255, 255), 1.0f);
         g.DrawPath(&rim, &track);
 
         wchar_t lbl[32];
-        float sec = (float)g_m.lyrics_offset_ms / 1000.0f;
-        swprintf(lbl, 32, (sec >= 0.0f) ? L"+%.1fs" : L"%.1fs", sec);
+        int rel_ms = g_m.lyrics_offset_ms - (int)PILL_BASE_MS;
+        float rel_sec = (float)rel_ms / 1000.0f;
+        if (abs(rel_ms) < 25) swprintf(lbl, 32, L"0.0s");
+        else swprintf(lbl, 32, (rel_ms > 0) ? L"+%.1fs" : L"%.1fs", rel_sec);
 
         float bw = 60.0f, bh = 26.0f;
         float bx = px - bw - 10.0f;
@@ -840,7 +888,6 @@ static int compute_vol_steps_locked(void) {
     int delta = tgt_step - cur_step;
     if (tgt_step == 0 && cur_step > 0) delta -= 1;
     if (tgt_step == 16 && cur_step < 16) delta += 1;
-    g_m.iphone_vol_frac = (float)tgt_step / 16.0f;
     return delta;
 }
 
@@ -852,7 +899,11 @@ extern "C" int music_ui_init(const char *device_name, MusicRedrawNotifyCb on_red
     g_m.is_playing = 1;
     g_m.optimistic_until_ms = 0;
     g_m.vol_lock_until_ms = 0;
+    g_m.pause_pending_since_ms = 0;
+    g_m.skip_grace_until_ms = 0;
     g_m.track_changed_ms = 0;
+    g_m.pause_pending_since_ms = 0;
+    g_m.skip_grace_until_ms = 0;
     g_m.view_mode = VIEW_PLAYER;
     g_m.hover_btn = MUSIC_ACT_NONE;
     g_m.pressed_btn = MUSIC_ACT_NONE;
@@ -862,6 +913,12 @@ extern "C" int music_ui_init(const char *device_name, MusicRedrawNotifyCb on_red
     g_m.cover_play_vel = 0.0f;
     g_m.lyrics_alpha = 0.0f;
     g_m.queue_alpha = 0.0f;
+    g_m.prev_anim_t = 1.0f;
+    g_m.prev_anim_on = 0;
+    g_m.prev_flash = 0.0f;
+    g_m.next_anim_t = 1.0f;
+    g_m.next_anim_on = 0;
+    g_m.next_flash = 0.0f;
     g_m.volume_frac = 1.0f;
     g_m.volume_vis_frac = 1.0f;
     g_m.iphone_vol_frac = 1.0f;
@@ -870,6 +927,12 @@ extern "C" int music_ui_init(const char *device_name, MusicRedrawNotifyCb on_red
     g_m.dragging_pill = 0;
     g_m.pill_hovered = 0;
     g_m.pill_expand = 0.0f;
+    g_m.prev_anim_t = 1.0f;
+    g_m.prev_anim_on = 0;
+    g_m.prev_flash = 0.0f;
+    g_m.next_anim_t = 1.0f;
+    g_m.next_anim_on = 0;
+    g_m.next_flash = 0.0f;
     g_m.pill_active_until_ms = 0;
     g_m.cover_raw_bmp = NULL;
     g_m.shadow_bmp = NULL;
@@ -920,6 +983,8 @@ extern "C" int music_ui_set_metadata(const char *title, const char *artist, cons
         g_m.current_elapsed_sec = 0.0;
         g_m.last_elapsed_time = qpc_sec();
         g_m.track_changed_ms = now_ms;
+        g_m.skip_grace_until_ms = now_ms + 1100;
+        if (g_m.pause_pending_since_ms != 0) g_m.pause_pending_since_ms = now_ms;
 
         g_m.lyrics_gen++;
         gen_to_fetch = g_m.lyrics_gen;
@@ -1034,13 +1099,41 @@ extern "C" void music_ui_set_volume_frac(float frac) {
     if (!g_m.lock_ready) return;
     EnterCriticalSection(&g_m.lock);
     float c = clamp_f(frac, 0.0f, 1.0f);
+    g_m.iphone_vol_frac = c;
     if (!g_m.dragging_vol && GetTickCount64() >= g_m.vol_lock_until_ms) {
         if (fabsf(g_m.volume_frac - c) > 0.002f) {
             g_m.is_animating = 1;
         }
         g_m.volume_frac = c;
-        g_m.iphone_vol_frac = c;
     }
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_set_local_volume_frac(float frac) {
+    if (!g_m.lock_ready) return;
+    EnterCriticalSection(&g_m.lock);
+    float c = clamp_f(frac, 0.0f, 1.0f);
+    if (!g_m.dragging_vol) {
+        if (fabsf(g_m.volume_frac - c) > 0.002f) {
+            g_m.is_animating = 1;
+        }
+        g_m.volume_frac = c;
+    }
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_report_iphone_volume(float frac) {
+    if (!g_m.lock_ready) return;
+    EnterCriticalSection(&g_m.lock);
+    g_m.iphone_vol_frac = clamp_f(frac, 0.0f, 1.0f);
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_nudge_iphone_vol_step(int dir) {
+    if (!g_m.lock_ready || dir == 0) return;
+    EnterCriticalSection(&g_m.lock);
+    float step = (dir > 0) ? (1.0f / 16.0f) : -(1.0f / 16.0f);
+    g_m.iphone_vol_frac = clamp_f(g_m.iphone_vol_frac + step, 0.0f, 1.0f);
     LeaveCriticalSection(&g_m.lock);
 }
 
@@ -1052,6 +1145,27 @@ extern "C" float music_ui_get_volume_frac(void) {
     return v;
 }
 
+extern "C" float music_ui_get_iphone_vol_frac(void) {
+    if (!g_m.lock_ready) return 1.0f;
+    EnterCriticalSection(&g_m.lock);
+    float v = g_m.iphone_vol_frac;
+    LeaveCriticalSection(&g_m.lock);
+    return v;
+}
+
+extern "C" int music_ui_has_content(int *out_has_meta, int *out_has_art) {
+    int hm = 0, ha = 0;
+    if (g_m.lock_ready) {
+        EnterCriticalSection(&g_m.lock);
+        hm = (g_m.title[0] != '\0' || g_m.artist[0] != '\0') ? 1 : 0;
+        ha = (g_m.cover_raw_bmp != NULL) ? 1 : 0;
+        LeaveCriticalSection(&g_m.lock);
+    }
+    if (out_has_meta) *out_has_meta = hm;
+    if (out_has_art) *out_has_art = ha;
+    return (hm || ha) ? 1 : 0;
+}
+
 extern "C" void music_ui_set_playing_state(int is_playing, int force_now) {
     if (!g_m.lock_ready) return;
     EnterCriticalSection(&g_m.lock);
@@ -1060,8 +1174,27 @@ extern "C" void music_ui_set_playing_state(int is_playing, int force_now) {
         LeaveCriticalSection(&g_m.lock);
         return;
     }
-    get_elapsed_locked();
     int next_p = is_playing ? 1 : 0;
+    if (next_p) {
+        g_m.pause_pending_since_ms = 0;
+    } else if (!force_now && g_m.is_playing) {
+        ULONGLONG grace = ((now_ms < g_m.skip_grace_until_ms) ||
+                           (g_m.track_changed_ms != 0 && (now_ms - g_m.track_changed_ms) < 1200))
+                          ? 1050ULL : 450ULL;
+        if (g_m.pause_pending_since_ms == 0) {
+            g_m.pause_pending_since_ms = now_ms;
+            LeaveCriticalSection(&g_m.lock);
+            return;
+        }
+        if ((now_ms - g_m.pause_pending_since_ms) < grace) {
+            LeaveCriticalSection(&g_m.lock);
+            return;
+        }
+        g_m.pause_pending_since_ms = 0;
+    } else {
+        g_m.pause_pending_since_ms = 0;
+    }
+    get_elapsed_locked();
     if (g_m.is_playing != next_p) {
         g_m.is_playing = next_p;
         g_m.is_animating = 1;
@@ -1077,10 +1210,12 @@ extern "C" void music_ui_toggle_play_optimistic(void) {
     EnterCriticalSection(&g_m.lock);
     get_elapsed_locked();
     g_m.is_playing = !g_m.is_playing;
+    g_m.pause_pending_since_ms = 0;
+    g_m.skip_grace_until_ms = 0;
     g_m.is_animating = 1;
     g_m.last_anim_time = qpc_sec();
     g_m.last_elapsed_time = qpc_sec();
-    g_m.optimistic_until_ms = GetTickCount64() + 650;
+    g_m.optimistic_until_ms = GetTickCount64() + 750;
     LeaveCriticalSection(&g_m.lock);
 }
 
@@ -1090,9 +1225,11 @@ extern "C" int music_ui_recommended_tick_ms(void) {
     EnterCriticalSection(&g_m.lock);
     ULONGLONG now_ms = GetTickCount64();
     int pill_pending_hide = (g_m.pill_expand > 0.01f && !g_m.dragging_pill && !g_m.pill_hovered && now_ms >= g_m.pill_active_until_ms);
-    if (g_m.is_animating || g_m.dragging_vol || g_m.dragging_pill || pill_pending_hide) {
+    int pill_waiting_hide = (g_m.pill_expand > 0.01f && !g_m.dragging_pill && !g_m.pill_hovered && now_ms < g_m.pill_active_until_ms);
+    if (g_m.is_animating || g_m.dragging_vol || g_m.dragging_pill || pill_pending_hide ||
+        g_m.prev_anim_on || g_m.prev_flash > 0.005f || g_m.next_anim_on || g_m.next_flash > 0.005f) {
         ms = 12;
-    } else if (g_m.view_mode == VIEW_LYRICS && g_m.lyrics_synced) {
+    } else if (pill_waiting_hide || (g_m.pause_pending_since_ms != 0 && g_m.is_playing) || (g_m.view_mode == VIEW_LYRICS && g_m.lyrics_synced)) {
         ms = 30;
     }
     LeaveCriticalSection(&g_m.lock);
@@ -1123,7 +1260,7 @@ extern "C" int music_ui_on_mouse_move(float vx, float vy, int *out_vol_changed) 
         if (out_vol_changed) *out_vol_changed = 1;
     } else if (g_m.dragging_pill) {
         g_m.lyrics_offset_ms = pill_offset_from_y(vy);
-        g_m.pill_active_until_ms = now_ms + 2000;
+        g_m.pill_active_until_ms = now_ms + 500;
         g_m.is_animating = 1;
         need_redraw = 1;
         hand = 1;
@@ -1137,7 +1274,7 @@ extern "C" int music_ui_on_mouse_move(float vx, float vy, int *out_vol_changed) 
         int ph = (hit == MUSIC_ACT_OFFSET_PILL) ? 1 : 0;
         if (g_m.pill_hovered != ph) {
             g_m.pill_hovered = ph;
-            if (!ph) g_m.pill_active_until_ms = now_ms + 1400;
+            if (!ph) g_m.pill_active_until_ms = now_ms + 500;
             g_m.is_animating = 1;
             need_redraw = 1;
         }
@@ -1154,7 +1291,7 @@ extern "C" void music_ui_on_mouse_leave(void) {
     g_m.hover_btn = MUSIC_ACT_NONE;
     if (g_m.pill_hovered) {
         g_m.pill_hovered = 0;
-        g_m.pill_active_until_ms = GetTickCount64() + 1200;
+        g_m.pill_active_until_ms = GetTickCount64() + 500;
     }
     g_m.is_animating = 1;
     LeaveCriticalSection(&g_m.lock);
@@ -1174,7 +1311,7 @@ extern "C" int music_ui_on_mouse_down(float vx, float vy, int *out_vol_changed) 
     } else if (hit == MUSIC_ACT_OFFSET_PILL) {
         g_m.dragging_pill = 1;
         g_m.pill_hovered = 1;
-        g_m.pill_active_until_ms = GetTickCount64() + 2000;
+        g_m.pill_active_until_ms = GetTickCount64() + 500;
         g_m.lyrics_offset_ms = pill_offset_from_y(vy);
         g_m.is_animating = 1;
     }
@@ -1200,14 +1337,30 @@ extern "C" int music_ui_on_mouse_up(float vx, float vy, int *out_offset_changed,
         result = MUSIC_ACT_VOLUME;
     } else if (g_m.dragging_pill) {
         g_m.dragging_pill = 0;
-        g_m.pill_active_until_ms = now_ms + 1800;
+        int cur_hit = hit_test_control_locked(vx, vy);
+        g_m.pill_hovered = (cur_hit == MUSIC_ACT_OFFSET_PILL) ? 1 : 0;
+        g_m.pill_active_until_ms = now_ms + 500;
         g_m.is_animating = 1;
         if (out_offset_changed) *out_offset_changed = 1;
         result = MUSIC_ACT_OFFSET_PILL;
     } else {
         int hit = hit_test_control_locked(vx, vy);
         int act = (hit == g_m.pressed_btn) ? hit : MUSIC_ACT_NONE;
-        if (act == MUSIC_ACT_LYRICS) {
+        if (act == MUSIC_ACT_PREV) {
+            g_m.prev_anim_t = 0.0f;
+            g_m.prev_anim_on = 1;
+            g_m.prev_flash = 1.0f;
+            g_m.skip_grace_until_ms = now_ms + 1200;
+            g_m.is_animating = 1;
+            g_m.last_anim_time = qpc_sec();
+        } else if (act == MUSIC_ACT_NEXT) {
+            g_m.next_anim_t = 0.0f;
+            g_m.next_anim_on = 1;
+            g_m.next_flash = 1.0f;
+            g_m.skip_grace_until_ms = now_ms + 1200;
+            g_m.is_animating = 1;
+            g_m.last_anim_time = qpc_sec();
+        } else if (act == MUSIC_ACT_LYRICS) {
             g_m.view_mode = (g_m.view_mode == VIEW_LYRICS) ? VIEW_PLAYER : VIEW_LYRICS;
             g_m.lyrics_scroll_offset = 0.0f;
             g_m.scroll_initialized = 0;
@@ -1232,6 +1385,7 @@ extern "C" void music_ui_toggle_lyrics(void) {
     g_m.view_mode = (g_m.view_mode == VIEW_LYRICS) ? VIEW_PLAYER : VIEW_LYRICS;
     g_m.lyrics_scroll_offset = 0.0f;
     g_m.scroll_initialized = 0;
+    g_m.skip_grace_until_ms = GetTickCount64() + 1200;
     g_m.is_animating = 1;
     g_m.last_anim_time = qpc_sec();
     LeaveCriticalSection(&g_m.lock);
@@ -1254,8 +1408,25 @@ extern "C" void music_ui_nudge_offset_ms(int delta_ms) {
     if (v < (int)PILL_MIN_MS) v = (int)PILL_MIN_MS;
     if (v > (int)PILL_MAX_MS) v = (int)PILL_MAX_MS;
     g_m.lyrics_offset_ms = v;
-    g_m.pill_active_until_ms = GetTickCount64() + 1800;
+    g_m.pill_active_until_ms = GetTickCount64() + 900;
     g_m.is_animating = 1;
+    LeaveCriticalSection(&g_m.lock);
+}
+
+extern "C" void music_ui_trigger_skip_anim(int dir) {
+    if (!g_m.lock_ready || dir == 0) return;
+    EnterCriticalSection(&g_m.lock);
+    if (dir < 0) {
+        g_m.prev_anim_t = 0.0f;
+        g_m.prev_anim_on = 1;
+        g_m.prev_flash = 1.0f;
+    } else {
+        g_m.next_anim_t = 0.0f;
+        g_m.next_anim_on = 1;
+        g_m.next_flash = 1.0f;
+    }
+    g_m.is_animating = 1;
+    g_m.last_anim_time = qpc_sec();
     LeaveCriticalSection(&g_m.lock);
 }
 
@@ -1281,7 +1452,7 @@ extern "C" int music_ui_on_scroll(float vx, float vy, int wheel_delta, int *out_
         if (v < (int)PILL_MIN_MS) v = (int)PILL_MIN_MS;
         if (v > (int)PILL_MAX_MS) v = (int)PILL_MAX_MS;
         g_m.lyrics_offset_ms = v;
-        g_m.pill_active_until_ms = GetTickCount64() + 1800;
+        g_m.pill_active_until_ms = GetTickCount64() + 500;
         g_m.is_animating = 1;
         if (out_offset_changed) *out_offset_changed = 1;
         LeaveCriticalSection(&g_m.lock);
@@ -1420,6 +1591,27 @@ extern "C" int music_ui_render_bgra(uint8_t *dst_bgra, int w, int h) {
     step_val(g_m.queue_alpha, target_que, k_ui);
     step_val(g_m.vol_expand,  target_vol,  1.0f - expf(-16.0f * dt));
     step_val(g_m.pill_expand, target_pill, 1.0f - expf(-15.0f * dt));
+
+    if (g_m.prev_anim_on) {
+        g_m.prev_anim_t += dt / 0.22f;
+        if (g_m.prev_anim_t >= 1.0f) { g_m.prev_anim_t = 1.0f; g_m.prev_anim_on = 0; }
+        else still_anim = 1;
+    }
+    if (g_m.prev_flash > 0.0f) {
+        g_m.prev_flash -= dt / 0.36f;
+        if (g_m.prev_flash <= 0.005f) g_m.prev_flash = 0.0f;
+        else still_anim = 1;
+    }
+    if (g_m.next_anim_on) {
+        g_m.next_anim_t += dt / 0.22f;
+        if (g_m.next_anim_t >= 1.0f) { g_m.next_anim_t = 1.0f; g_m.next_anim_on = 0; }
+        else still_anim = 1;
+    }
+    if (g_m.next_flash > 0.0f) {
+        g_m.next_flash -= dt / 0.36f;
+        if (g_m.next_flash <= 0.005f) g_m.next_flash = 0.0f;
+        else still_anim = 1;
+    }
 
     /* Recorrido suave de la barra de volumen estilo iOS */
     float k_vol_vis = g_m.dragging_vol ? (1.0f - expf(-22.0f * dt)) : (1.0f - expf(-13.5f * dt));
@@ -1705,22 +1897,34 @@ extern "C" int music_ui_render_bgra(uint8_t *dst_bgra, int w, int h) {
         g.DrawString(t_right, -1, &font_time, Gdiplus::RectF(pad + content_w - 110.0f, bar_y + 13.0f, 110.0f, 20.0f), &sf_right, &br_muted);
     }
 
-    /* 6. Botones de transporte (<<   ||   >>) */
-    if (g_m.hover_btn == MUSIC_ACT_PREV) {
-        Gdiplus::SolidBrush hb(Gdiplus::Color(34, 255, 255, 255));
-        g.FillEllipse(&hb, 134.0f - 34.0f, ty - 34.0f, 68.0f, 68.0f);
-    } else if (g_m.hover_btn == MUSIC_ACT_PLAYPAUSE) {
-        Gdiplus::SolidBrush hb(Gdiplus::Color(34, 255, 255, 255));
-        g.FillEllipse(&hb, 270.0f - 40.0f, ty - 40.0f, 80.0f, 80.0f);
-    } else if (g_m.hover_btn == MUSIC_ACT_NEXT) {
-        Gdiplus::SolidBrush hb(Gdiplus::Color(34, 255, 255, 255));
-        g.FillEllipse(&hb, 406.0f - 34.0f, ty - 34.0f, 68.0f, 68.0f);
+    /* 6. Botones de transporte (<<   ||   >>) con halo circular y deslizamiento estilo Apple Music */
+    {
+        int pa = (g_m.hover_btn == MUSIC_ACT_PREV) ? 34 : 0;
+        int pf = (int)lround(64.0f * g_m.prev_flash * g_m.prev_flash);
+        if (pf > pa) pa = pf;
+        if (pa > 0) {
+            float pr = (g_m.prev_flash > 0.01f) ? (35.0f + 5.0f * (1.0f - g_m.prev_flash)) : 34.0f;
+            Gdiplus::SolidBrush hb(Gdiplus::Color((BYTE)pa, 255, 255, 255));
+            g.FillEllipse(&hb, 134.0f - pr, ty - pr, pr * 2.0f, pr * 2.0f);
+        }
+        if (g_m.hover_btn == MUSIC_ACT_PLAYPAUSE) {
+            Gdiplus::SolidBrush hb(Gdiplus::Color(34, 255, 255, 255));
+            g.FillEllipse(&hb, 270.0f - 40.0f, ty - 40.0f, 80.0f, 80.0f);
+        }
+        int na = (g_m.hover_btn == MUSIC_ACT_NEXT) ? 34 : 0;
+        int nf = (int)lround(64.0f * g_m.next_flash * g_m.next_flash);
+        if (nf > na) na = nf;
+        if (na > 0) {
+            float nr = (g_m.next_flash > 0.01f) ? (35.0f + 5.0f * (1.0f - g_m.next_flash)) : 34.0f;
+            Gdiplus::SolidBrush hb(Gdiplus::Color((BYTE)na, 255, 255, 255));
+            g.FillEllipse(&hb, 406.0f - nr, ty - nr, nr * 2.0f, nr * 2.0f);
+        }
     }
 
     Gdiplus::Color c_btn(246, 255, 255, 255);
-    draw_prev_icon(g, 134.0f, ty, c_btn);
+    draw_prev_icon(g, 134.0f, ty, g_m.prev_anim_t, g_m.prev_anim_on, c_btn);
     draw_play_pause_icon(g, 270.0f, ty, g_m.is_playing, c_btn);
-    draw_next_icon(g, 406.0f, ty, c_btn);
+    draw_next_icon(g, 406.0f, ty, g_m.next_anim_t, g_m.next_anim_on, c_btn);
 
     /* 7. Barra de volumen interactiva estilo Apple Music (con recorrido animado) */
     Gdiplus::Color c_spk(lerp_f(148.0f, 225.0f, g_m.vol_expand), 255, 255, 255);

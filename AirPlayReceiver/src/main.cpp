@@ -23,6 +23,7 @@ extern "C" {
 #include "config.h"
 #include "dacp_client.h"
 #include "video_d3d11.h"
+#include "music_ui.h"
 #include "url_player.h"
 #include "audio_wasapi.h"
 
@@ -34,13 +35,21 @@ static volatile LONG g_ios_vol_known = 0;
 static volatile LONG g_ios_vol_milli = 1000;
 static ULONGLONG g_dacp_ready_since_ms = 0;
 static ULONGLONG g_vol_restore_deadline_ms = 0;
+static ULONGLONG g_conn_start_ms = 0;
+static ULONGLONG g_vol_restore_next_try_ms = 0;
+static int g_vol_restore_attempts = 0;
 static void on_session_close_requested(void) { InterlockedExchange(&g_disconnect_session_req, 1); }
 static volatile LONG g_audio_paused_ui = 0;
 static volatile LONG g_connected = 0;
+static volatile LONG g_conn_count = 0;
+static volatile LONG g_url_orphan_ticks = 0;
+static volatile LONG g_vol_probe_sent = 0;
 static volatile LONG g_audio_flushes = 0;
 static ULONGLONG g_last_flush_ms = 0;
 static unsigned long g_video_frames = 0;
 static unsigned long g_audio_packets = 0;
+static int g_idle_audio_pkts = 0;
+static ULONGLONG g_idle_audio_last_ms = 0;
 static raop_t *g_raop = NULL;
 static AirPlayConfig g_cfg;
 static char g_cfg_path[MAX_PATH] = {0};
@@ -74,6 +83,10 @@ extern "C" void airplay_diag_udp(const char *tag, int err, unsigned long long so
     diag_log(tag, "recvfrom WSAError=%d (sock=%llu)", err, sock);
 }
 
+extern "C" void airplay_diag_url(const char *msg) {
+    if (msg) diag_log("URL-VIDEO", "%s", msg);
+}
+
 static void enable_per_monitor_dpi(void) {
     typedef BOOL (WINAPI *SetDpiCtxFn)(HANDLE);
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -99,7 +112,7 @@ static void apply_raop_plist(raop_t *raop, const AirPlayConfig *cfg) {
 
 static void on_ui_config_changed(const AirPlayConfig *new_cfg) {
     if (!new_cfg) return;
-    if (new_cfg->volume_pct != g_cfg.volume_pct) InterlockedExchange(&g_vol_restore_pending, 0);
+    if (new_cfg->volume_pct != g_cfg.volume_pct) { InterlockedExchange(&g_vol_restore_pending, 0); InterlockedExchange(&g_vol_restore_sent, 0); }
     g_cfg = *new_cfg;
     config_save(g_cfg_path, &g_cfg);
     video_apply_config(&g_cfg);
@@ -157,8 +170,7 @@ static void on_audio_metadata(void *cls, const void *buffer, int buflen) {
     if (title[0] || artist[0] || album[0]) {
         /* Solo imprime en consola cuando cambia la pista (elimina spam repetido) */
         if (video_on_music_metadata(title, artist, album)) {
-            printf("[MUSICA] %s - %s (%s)\n", artist[0] ? artist : "?", title[0] ? title : "?", album);
-            fflush(stdout);
+            diag_log("MUSICA", "%s - %s (%s)", artist[0] ? artist : "?", title[0] ? title : "?", album);
         }
     }
 }
@@ -199,6 +211,7 @@ static void bind_audio_progress(...) {}
 static void on_export_dacp(void *cls, const char *active_remote, const char *dacp_id) {
     (void)cls;
     if (active_remote && dacp_id) {
+        diag_log("DACP", "Credenciales recibidas (id=%s)", dacp_id);
         dacp_set_credentials(active_remote, dacp_id);
     }
 }
@@ -311,10 +324,17 @@ DEF_OPTIONAL_BINDER(register_client)
 DEF_OPTIONAL_BINDER(check_register)
 
 static LONG WINAPI on_unhandled_crash(EXCEPTION_POINTERS *ep) {
-    fprintf(stderr, "\n!!! [CRASH] Excepcion 0x%08lX en direccion %p !!!\n",
-            (unsigned long)ep->ExceptionRecord->ExceptionCode,
-            ep->ExceptionRecord->ExceptionAddress);
-    fflush(stderr);
+    void *addr = ep ? ep->ExceptionRecord->ExceptionAddress : NULL;
+    DWORD code = ep ? ep->ExceptionRecord->ExceptionCode : 0;
+    HMODULE hm = NULL;
+    char mod_name[MAX_PATH] = "(desconocido)";
+    unsigned long long rva = 0;
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)addr, &hm) && hm) {
+        GetModuleFileNameA(hm, mod_name, MAX_PATH);
+        rva = (unsigned long long)((uintptr_t)addr - (uintptr_t)hm);
+    }
+    diag_log("CRASH", "Excepcion 0x%08lX en %p (modulo=%s +0x%llX)", (unsigned long)code, addr, mod_name, rva);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -357,34 +377,64 @@ static void on_log(void *cls, int level, const char *msg) {
     }
 }
 
+static void on_dacp_vol_queried(int vol_pct) {
+    if (vol_pct < 0 || vol_pct > 100) return;
+    float f = (float)vol_pct / 100.0f;
+    InterlockedExchange(&g_ios_vol_milli, (LONG)lround(f * 1000.0f));
+    InterlockedExchange(&g_ios_vol_known, 1);
+    video_on_iphone_volume_report(f);
+    diag_log("VOL", "Volumen actual del iPhone consultado via DACP: %d%%", vol_pct);
+}
+
 static void on_conn_init(void *cls) {
     (void)cls;
-    if (url_player_is_active()) return;
+    InterlockedExchange(&g_url_orphan_ticks, 0);
+    LONG cnt = InterlockedIncrement(&g_conn_count);
+    if (cnt > 1 || url_player_is_active()) {
+        diag_log("CONEXION", "Conexion secundaria AirPlay abierta (activas=%ld)", cnt);
+        return;
+    }
     g_video_frames = 0;
     g_audio_packets = 0;
+    g_idle_audio_pkts = 0;
+    g_idle_audio_last_ms = 0;
     InterlockedExchange(&g_audio_paused_ui, 0);
     InterlockedExchange(&g_connected, 1);
     InterlockedExchange(&g_vol_restore_pending, 1);
     InterlockedExchange(&g_vol_restore_sent, 0);
+    InterlockedExchange(&g_vol_probe_sent, 0);
     InterlockedExchange(&g_ios_vol_known, 0);
     InterlockedExchange(&g_ios_vol_milli, 1000);
+    g_conn_start_ms = GetTickCount64();
     g_dacp_ready_since_ms = 0;
-    g_vol_restore_deadline_ms = GetTickCount64() + 6000;
+    g_vol_restore_attempts = 0;
+    g_vol_restore_next_try_ms = 0;
+    g_vol_restore_deadline_ms = g_conn_start_ms + 9000;
     float saved_v = (float)g_cfg.volume_pct / 100.0f;
     audio_set_volume_linear(saved_v);
-    video_on_music_volume(saved_v);
+    video_on_music_volume_local(saved_v);
     diag_log("CONEXION", "Dispositivo AirPlay conectado (restaurando volumen=%d%%)", g_cfg.volume_pct);
 }
 
 static void on_conn_destroy(void *cls) {
     (void)cls;
-    if (url_player_is_active()) return;
+    LONG rem = InterlockedDecrement(&g_conn_count);
+    if (rem < 0) {
+        InterlockedExchange(&g_conn_count, 0);
+        rem = 0;
+    }
+    if (url_player_is_active() || rem > 0) {
+        diag_log("CONEXION", "Conexion secundaria cerrada (restantes=%ld, url_activo=%d)", rem, url_player_is_active());
+        return;
+    }
     diag_log("CONEXION", "Dispositivo desconectado (frames=%lu, audio=%lu)",
              g_video_frames, g_audio_packets);
     InterlockedExchange(&g_connected, 0);
     InterlockedExchange(&g_vol_restore_pending, 0);
     InterlockedExchange(&g_vol_restore_sent, 0);
+    InterlockedExchange(&g_vol_probe_sent, 0);
     g_dacp_ready_since_ms = 0;
+    g_idle_audio_pkts = 0;
     InterlockedExchange(&g_audio_paused_ui, 0);
     dacp_clear();
     video_on_disconnect();
@@ -394,16 +444,20 @@ static void on_conn_destroy(void *cls) {
 static raop_t *g_url_raop = NULL;
 
 static void on_url_video_eos(void) {
-    diag_log("URL-VIDEO", "Fin de reproduccion (EOS), notificando al iPhone");
+    diag_log("URL-VIDEO", "Fin de reproduccion (EOS), cerrando limpio via /playback-info");
     video_on_url_stopped();
-    if (g_url_raop) {
-        raop_handle_eos(g_url_raop);
-    }
 }
 
 static void on_url_video_play(void *cls, const char *location, const float start_position) {
     (void)cls;
-    diag_log("URL-VIDEO", "Solicitud /play (inicio=%.2fs): %s", start_position, location ? location : "(null)");
+    if (!location || !location[0]) {
+        diag_log("URL-VIDEO", "Esquema no soportado por AirPlay 1 (ej. anuncio video://), cierre limpio sin desconectar");
+        url_player_play("", -1.0f);
+        return;
+    }
+    g_video_frames = 0;
+    g_idle_audio_pkts = 0;
+    diag_log("URL-VIDEO", "Solicitud /play (inicio=%.2fs): %s", start_position, location);
     url_player_play(location, start_position);
 }
 
@@ -425,6 +479,7 @@ static void on_url_video_stop(void *cls) {
 
 static void on_url_video_playback_info(void *cls, playback_info_t *info) {
     (void)cls;
+    InterlockedExchange(&g_url_orphan_ticks, 0);
     if (!info) return;
     double dur = 0.0, pos = 0.0;
     float rate = 0.0f;
@@ -468,9 +523,6 @@ static void on_video_reset_v173(void *cls, reset_type_t reset_type) {
         reset_type == RESET_TYPE_HLS_EOS ||
         reset_type == RESET_TYPE_NOHOLD) {
         url_player_stop();
-        if (g_url_raop) {
-            raop_destroy_airplay_video(g_url_raop, -1);
-        }
     }
     video_flush_decoder();
 }
@@ -496,8 +548,17 @@ static void on_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *da
         printf("[AUDIO] Primer paquete recibido (%d bytes, ct=%u)\n", data->data_len, (unsigned)data->ct);
         fflush(stdout);
     }
-    if (g_video_frames == 0 && g_audio_packets == 15) {
-        video_notify_audio_active();
+    if (g_video_frames == 0 && video_wants_music_wakeup() && !g_disconnect_session_req) {
+        ULONGLONG now_a = GetTickCount64();
+        if (now_a - g_idle_audio_last_ms > 500) g_idle_audio_pkts = 0;
+        g_idle_audio_last_ms = now_a;
+        g_idle_audio_pkts++;
+        if (g_idle_audio_pkts >= 6) {
+            g_idle_audio_pkts = 0;
+            video_notify_audio_active();
+        }
+    } else {
+        g_idle_audio_pkts = 0;
     }
     if (InterlockedCompareExchange(&g_audio_paused_ui, 0, 1) == 1) {
         if (g_last_flush_ms != 0) {
@@ -515,6 +576,7 @@ static void on_audio_flush(void *cls) {
     LONG n = InterlockedIncrement(&g_audio_flushes);
     g_last_flush_ms = GetTickCount64();
     diag_log("AUDIO", "on_audio_flush (#%ld)", n);
+    g_idle_audio_pkts = 0;
     audio_flush_buffer();
     InterlockedExchange(&g_audio_paused_ui, 1);
     video_on_music_paused();
@@ -543,13 +605,28 @@ static void on_audio_volume(void *cls, float volume) {
     float ios_f = (volume <= -140.0f) ? 0.0f : ((volume + 30.0f) / 30.0f);
     if (ios_f < 0.0f) ios_f = 0.0f;
     if (ios_f > 1.0f) ios_f = 1.0f;
-    InterlockedExchange(&g_ios_vol_milli, (LONG)lround(ios_f * 1000.0f));
+    LONG new_milli = (LONG)lround(ios_f * 1000.0f);
+    int was_known = (int)g_ios_vol_known;
+    LONG prev_milli = g_ios_vol_milli;
+    InterlockedExchange(&g_ios_vol_milli, new_milli);
     InterlockedExchange(&g_ios_vol_known, 1);
+
+    video_on_iphone_volume_report(ios_f);
+
+    /* Ignorar paquetes residuales fuera de conexion (evita pisar airplay.cfg con 100% al desconectar) */
+    if (!g_connected) return;
+
+    ULONGLONG since_conn = GetTickCount64() - g_conn_start_ms;
+    if (g_vol_restore_pending && !g_vol_restore_sent && since_conn > 2200 &&
+        was_known && labs(new_milli - prev_milli) >= 35) {
+        diag_log("VOL", "Cambio manual en iPhone durante espera; cancelando restauracion");
+        InterlockedExchange(&g_vol_restore_pending, 0);
+    }
 
     if (g_vol_restore_pending) {
         float saved_f = (float)g_cfg.volume_pct / 100.0f;
         audio_set_volume_linear(saved_f);
-        video_on_music_volume(saved_f);
+        video_on_music_volume_local(saved_f);
         return;
     }
     if (dacp_is_volume_busy()) return;
@@ -557,7 +634,7 @@ static void on_audio_volume(void *cls, float volume) {
     float nf = audio_get_volume_linear();
     video_on_music_volume(nf);
     int pct = (int)lround(nf * 100.0f);
-    if (pct != g_cfg.volume_pct) {
+    if (since_conn >= 1200 && pct != g_cfg.volume_pct) {
         g_cfg.volume_pct = pct;
         config_save(g_cfg_path, &g_cfg);
         video_apply_config(&g_cfg);
@@ -611,9 +688,20 @@ int main(int argc, char *argv[]) {
         }
     }
     if (server_name[0] == '\0') {
-        DWORD sz = sizeof(server_name);
-        if (!GetComputerNameA(server_name, &sz)) {
-            snprintf(server_name, sizeof(server_name), "AirPlay-PC");
+        wchar_t wname[128] = {0};
+        DWORD wsz = (DWORD)(sizeof(wname) / sizeof(wname[0]));
+        if (!GetComputerNameExW(ComputerNameDnsHostname, wname, &wsz) || wname[0] == L'\0') {
+            wsz = (DWORD)(sizeof(wname) / sizeof(wname[0]));
+            GetComputerNameExW(ComputerNamePhysicalDnsHostname, wname, &wsz);
+        }
+        if (wname[0] != L'\0') {
+            WideCharToMultiByte(CP_UTF8, 0, wname, -1, server_name, (int)sizeof(server_name), NULL, NULL);
+        }
+        if (server_name[0] == '\0') {
+            DWORD sz = sizeof(server_name);
+            if (!GetComputerNameA(server_name, &sz)) {
+                snprintf(server_name, sizeof(server_name), "AirPlay-PC");
+            }
         }
     }
 
@@ -657,6 +745,7 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     dacp_init();
+    dacp_set_vol_step_ack_cb(music_ui_nudge_iphone_vol_step);
     url_player_init(on_url_video_eos);
 
     if (video_init(server_name, g_cfg_path, &g_cfg, on_ui_config_changed, on_exit_requested) != 0) {
@@ -672,7 +761,7 @@ int main(int argc, char *argv[]) {
     {
         float init_v = (float)g_cfg.volume_pct / 100.0f;
         audio_set_volume_linear(init_v);
-        video_on_music_volume(init_v);
+        video_on_music_volume_local(init_v);
     }
 
     raop_callbacks_t cbs;
@@ -803,6 +892,9 @@ int main(int argc, char *argv[]) {
         Sleep(200);
         if (InterlockedExchange(&g_disconnect_session_req, 0)) {
             diag_log("SESION", "Ventana cerrada: desconectando sesion AirPlay activa...");
+            InterlockedExchange(&g_conn_count, 0);
+            InterlockedExchange(&g_connected, 0);
+            InterlockedExchange(&g_vol_restore_pending, 0);
             dacp_clear();
             audio_flush_buffer();
             if (url_player_is_active()) {
@@ -839,11 +931,42 @@ int main(int argc, char *argv[]) {
         }
                 ULONGLONG now = GetTickCount64();
 
+        if (url_player_is_active()) {
+            if (g_conn_count <= 0) {
+                if (InterlockedIncrement(&g_url_orphan_ticks) >= 5) {
+                    diag_log("CONEXION", "iPhone desconectado durante Video URL (activas=0); deteniendo reproduccion...");
+                    InterlockedExchange(&g_url_orphan_ticks, 0);
+                    InterlockedExchange(&g_connected, 0);
+                    InterlockedExchange(&g_vol_restore_pending, 0);
+                    InterlockedExchange(&g_vol_restore_sent, 0);
+                    InterlockedExchange(&g_vol_probe_sent, 0);
+                    g_dacp_ready_since_ms = 0;
+                    g_idle_audio_pkts = 0;
+                    InterlockedExchange(&g_audio_paused_ui, 0);
+                    dacp_clear();
+                    url_player_stop();
+                    video_on_disconnect();
+                    audio_flush_buffer();
+                }
+            } else {
+                InterlockedExchange(&g_url_orphan_ticks, 0);
+            }
+        } else {
+            InterlockedExchange(&g_url_orphan_ticks, 0);
+        }
+
         if (g_connected && g_vol_restore_pending) {
             if (!g_vol_restore_sent) {
                 if (dacp_is_ready()) {
                     if (g_dacp_ready_since_ms == 0) g_dacp_ready_since_ms = now;
-                    if (g_ios_vol_known && (now - g_dacp_ready_since_ms) >= 450) {
+                    int can_send = dacp_is_resolved() || ((now - g_dacp_ready_since_ms) >= 900);
+                    if (!g_ios_vol_known && can_send && !g_vol_probe_sent) {
+                        InterlockedExchange(&g_vol_probe_sent, 1);
+                        int pdir = (g_cfg.volume_pct < 100) ? -1 : 1;
+                        diag_log("VOL", "Consultando volumen real del iPhone via DACP (probe=%+d)...", pdir);
+                        dacp_probe_volume_async(pdir, on_dacp_vol_queried);
+                    }
+                    if (g_ios_vol_known && can_send && now >= g_vol_restore_next_try_ms) {
                         float ios_f = (float)g_ios_vol_milli / 1000.0f;
                         float saved_f = (float)g_cfg.volume_pct / 100.0f;
                         int cur_step = (int)lround(ios_f * 16.0f);
@@ -852,22 +975,28 @@ int main(int argc, char *argv[]) {
                         if (tgt_step == 0 && cur_step > 0) delta -= 1;
                         if (tgt_step == 16 && cur_step < 16) delta += 1;
                         InterlockedExchange(&g_vol_restore_sent, 1);
+                        g_vol_restore_attempts++;
+                        g_vol_restore_next_try_ms = now + 1800;
                         if (delta != 0) {
-                            diag_log("VOL", "Sincronizando iPhone de %d%% a %d%% (%+d pasos DACP)",
-                                     (int)lround(ios_f * 100.0f), g_cfg.volume_pct, delta);
-                            dacp_send_volume_steps_async(delta);
+                            diag_log("VOL", "Restaurando volumen iPhone de %d%% a %d%% (%+d pasos DACP, intento %d)",
+                                     (int)lround(ios_f * 100.0f), g_cfg.volume_pct, delta, g_vol_restore_attempts);
+                            dacp_set_pending_volume_steps(delta);
                         } else {
                             InterlockedExchange(&g_vol_restore_pending, 0);
                         }
                     }
                 }
                 if (now >= g_vol_restore_deadline_ms) {
-                    diag_log("VOL", "DACP no listo tras conectar (ready=%d, ios_vol=%d); se mantiene volumen local %d%%",
-                             dacp_is_ready(), (int)g_ios_vol_known, g_cfg.volume_pct);
+                    diag_log("VOL", "DACP no listo tras conectar (ready=%d, resolved=%d, ios_vol=%d); se mantiene volumen local %d%%",
+                             dacp_is_ready(), dacp_is_resolved(), (int)g_ios_vol_known, g_cfg.volume_pct);
                     InterlockedExchange(&g_vol_restore_pending, 0);
                 }
             } else if (!dacp_is_volume_busy()) {
-                InterlockedExchange(&g_vol_restore_pending, 0);
+                if (!dacp_last_vol_ok() && g_vol_restore_attempts < 2 && now < g_vol_restore_deadline_ms) {
+                    InterlockedExchange(&g_vol_restore_sent, 0);
+                } else {
+                    InterlockedExchange(&g_vol_restore_pending, 0);
+                }
             }
         }
 

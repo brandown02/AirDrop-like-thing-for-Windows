@@ -76,6 +76,7 @@ DNSSD_EXPORT void DNSSD_API DNSServiceRefDeallocate(DNSServiceRef sdRef);
 
 /* Resolucion mDNS de servicio DACP del iPhone (para Play/Pausa/Siguiente/Anterior) */
 int mdns_resolve_dacp(const char *dacp_id, char *out_ip, int ip_cap, uint16_t *out_port);
+void mdns_invalidate_dacp(const char *dacp_id);
 
 #ifdef __cplusplus
 }

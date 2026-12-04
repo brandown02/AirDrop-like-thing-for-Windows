@@ -36,10 +36,59 @@ static HANDLE g_thread = NULL;
 static volatile LONG g_running = 0;
 static char g_hostname[128] = "airplay-pc";
 
-/* Cache de ultimo servicio _dacp visto por multicast */
-static char g_snoop_dacp_id[64] = {0};
-static char g_snoop_dacp_ip[64] = {0};
-static uint16_t g_snoop_dacp_port = 0;
+/* Cache de servicios _dacp vistos por multicast (evita fallos en los primeros cambios de volumen) */
+typedef struct {
+    char id[64];
+    char ip[64];
+    uint16_t port;
+    ULONGLONG ts_ms;
+} dacp_snoop_entry_t;
+
+#define MAX_DACP_SNOOP 4
+static dacp_snoop_entry_t g_snoop_dacp[MAX_DACP_SNOOP];
+
+static void snoop_dacp_store_locked(const char *id, const char *ip, uint16_t port) {
+    if (!ip || !ip[0] || port == 0) return;
+    ULONGLONG now = GetTickCount64();
+    int slot = -1;
+    int oldest = 0;
+    ULONGLONG oldest_ts = (ULONGLONG)-1;
+    for (int i = 0; i < MAX_DACP_SNOOP; i++) {
+        if (g_snoop_dacp[i].port == 0) {
+            if (slot < 0) slot = i;
+        } else {
+            if (id && id[0] && strcmp(g_snoop_dacp[i].id, id) == 0) {
+                slot = i;
+                break;
+            }
+            if (g_snoop_dacp[i].ts_ms < oldest_ts) {
+                oldest_ts = g_snoop_dacp[i].ts_ms;
+                oldest = i;
+            }
+        }
+    }
+    if (slot < 0) slot = oldest;
+    snprintf(g_snoop_dacp[slot].id, sizeof(g_snoop_dacp[slot].id), "%s", (id && id[0]) ? id : "");
+    snprintf(g_snoop_dacp[slot].ip, sizeof(g_snoop_dacp[slot].ip), "%s", ip);
+    g_snoop_dacp[slot].port = port;
+    g_snoop_dacp[slot].ts_ms = now;
+}
+
+static int snoop_dacp_find_locked(const char *lowered_id, char *out_ip, int ip_cap, uint16_t *out_port) {
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < MAX_DACP_SNOOP; i++) {
+        if (g_snoop_dacp[i].port == 0 || g_snoop_dacp[i].ip[0] == '\0') continue;
+        if (now - g_snoop_dacp[i].ts_ms > 120000) continue;
+        if (!lowered_id || lowered_id[0] == '\0' ||
+            strcmp(g_snoop_dacp[i].id, lowered_id) == 0 ||
+            (g_snoop_dacp[i].id[0] != '\0' && strstr(g_snoop_dacp[i].id, lowered_id) != NULL)) {
+            if (out_ip && ip_cap > 0) snprintf(out_ip, (size_t)ip_cap, "%s", g_snoop_dacp[i].ip);
+            if (out_port) *out_port = g_snoop_dacp[i].port;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void ensure_lock(void) {
     if (InterlockedCompareExchange(&g_lock_init, 1, 0) == 0) {
@@ -190,7 +239,9 @@ static int dns_decode_name(const uint8_t *pkt, int len, int pos, char *out, int 
 }
 
 static int parse_dacp_response(const uint8_t *pkt, int len, const struct sockaddr_in *from,
-                               const char *want_substr, char *out_ip, int ip_cap, uint16_t *out_port) {
+                               const char *want_substr, char *out_ip, int ip_cap, uint16_t *out_port,
+                               char *out_id, int id_cap) {
+    if (out_id && id_cap > 0) out_id[0] = '\0';
     if (len < 12) return 0;
     if ((pkt[2] & 0x80) == 0) return 0; /* Solo respuestas */
 
@@ -207,10 +258,13 @@ static int parse_dacp_response(const uint8_t *pkt, int len, const struct sockadd
         pos += 4;
     }
 
-    uint16_t found_port = 0;
-    char found_ip[64] = {0};
+    int rr_start = pos;
     int total_rr = an + ns + ar;
+    uint16_t found_port = 0;
+    char srv_target[256] = {0};
+    char found_id[64] = {0};
 
+    /* Pasada 1: localizar registro SRV de _dacp y su host destino */
     for (int i = 0; i < total_rr; i++) {
         pos = dns_decode_name(pkt, len, pos, name, sizeof(name));
         if (pos < 0 || pos + 10 > len) break;
@@ -219,30 +273,63 @@ static int parse_dacp_response(const uint8_t *pkt, int len, const struct sockadd
         pos += 10;
         if (pos + rdlen > len) break;
 
-        if (rtype == 33 && rdlen >= 6) { /* SRV */
-            if (strstr(name, "_dacp") != NULL && (!want_substr || want_substr[0] == '\0' || strstr(name, want_substr) != NULL)) {
+        if (rtype == 33 && rdlen >= 6) {
+            if (strstr(name, "_dacp") != NULL &&
+                (!want_substr || want_substr[0] == '\0' || strstr(name, want_substr) != NULL)) {
                 found_port = (uint16_t)((pkt[pos + 4] << 8) | pkt[pos + 5]);
+                dns_decode_name(pkt, len, pos + 6, srv_target, sizeof(srv_target));
+                const char *p_ctrl = strstr(name, "itunes_ctrl_");
+                if (p_ctrl) {
+                    p_ctrl += 12;
+                    const char *dot = strchr(p_ctrl, '.');
+                    size_t idlen = dot ? (size_t)(dot - p_ctrl) : strlen(p_ctrl);
+                    if (idlen >= sizeof(found_id)) idlen = sizeof(found_id) - 1;
+                    memcpy(found_id, p_ctrl, idlen);
+                    found_id[idlen] = '\0';
+                } else {
+                    const char *dot = strchr(name, '.');
+                    size_t idlen = dot ? (size_t)(dot - name) : strlen(name);
+                    if (idlen >= sizeof(found_id)) idlen = sizeof(found_id) - 1;
+                    memcpy(found_id, name, idlen);
+                    found_id[idlen] = '\0';
+                }
+                break;
             }
-        } else if (rtype == 1 && rdlen == 4) { /* A */
-            snprintf(found_ip, sizeof(found_ip), "%u.%u.%u.%u",
-                     pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
         }
         pos += rdlen;
     }
 
-    if (found_port > 0) {
-        if (found_ip[0] == '\0' && from) {
-            inet_ntop(AF_INET, &from->sin_addr, found_ip, sizeof(found_ip));
-        }
-        if (found_ip[0] != '\0') {
-            if (out_ip && ip_cap > 0) snprintf(out_ip, (size_t)ip_cap, "%s", found_ip);
-            if (out_port) *out_port = found_port;
-            return 1;
-        }
-    }
-    return 0;
-}
+    if (found_port == 0) return 0;
 
+    /* Pasada 2: buscar registro A que coincida con srv_target; si no, usar IP emisora */
+    char found_ip[64] = {0};
+    pos = rr_start;
+    for (int i = 0; i < total_rr; i++) {
+        pos = dns_decode_name(pkt, len, pos, name, sizeof(name));
+        if (pos < 0 || pos + 10 > len) break;
+        uint16_t rtype = (uint16_t)((pkt[pos] << 8) | pkt[pos + 1]);
+        uint16_t rdlen = (uint16_t)((pkt[pos + 8] << 8) | pkt[pos + 9]);
+        pos += 10;
+        if (pos + rdlen > len) break;
+
+        if (rtype == 1 && rdlen == 4 && srv_target[0] != '\0' && strcmp(name, srv_target) == 0) {
+            snprintf(found_ip, sizeof(found_ip), "%u.%u.%u.%u",
+                     pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
+            break;
+        }
+        pos += rdlen;
+    }
+
+    if (found_ip[0] == '\0' && from) {
+        inet_ntop(AF_INET, &from->sin_addr, found_ip, sizeof(found_ip));
+    }
+    if (found_ip[0] == '\0') return 0;
+
+    if (out_ip && ip_cap > 0) snprintf(out_ip, (size_t)ip_cap, "%s", found_ip);
+    if (out_port) *out_port = found_port;
+    if (out_id && id_cap > 0) snprintf(out_id, (size_t)id_cap, "%s", found_id);
+    return 1;
+}
 static int build_service_response(uint8_t *pkt, int cap, const mdns_service_t *svc, uint32_t ip_net, uint32_t ttl) {
     memset(pkt, 0, 12);
     pkt[2] = 0x84;
@@ -418,19 +505,13 @@ static DWORD WINAPI mdns_thread_proc(LPVOID arg) {
         if (n > 12) {
             if ((rbuf[2] & 0x80) != 0) {
                 char dip[64] = {0};
+                char did[64] = {0};
                 uint16_t dport = 0;
-                char want[64] = {0};
-                EnterCriticalSection(&g_lock);
-                snprintf(want, sizeof(want), "%s", g_snoop_dacp_id);
-                LeaveCriticalSection(&g_lock);
-
-                if (parse_dacp_response(rbuf, n, &from, want, dip, sizeof(dip), &dport)) {
+                if (parse_dacp_response(rbuf, n, &from, NULL, dip, sizeof(dip), &dport, did, sizeof(did))) {
                     EnterCriticalSection(&g_lock);
-                    snprintf(g_snoop_dacp_ip, sizeof(g_snoop_dacp_ip), "%s", dip);
-                    g_snoop_dacp_port = dport;
+                    snoop_dacp_store_locked(did, dip, dport);
                     LeaveCriticalSection(&g_lock);
-                }
-            } else if (query_matches_us(rbuf, n)) {
+                }            } else if (query_matches_us(rbuf, n)) {
                 if (now - last_reply >= 150) {
                     send_all_announcements(sock, &from, 120);
                     last_reply = now;
@@ -449,6 +530,25 @@ static DWORD WINAPI mdns_thread_proc(LPVOID arg) {
     return 0;
 }
 
+void mdns_invalidate_dacp(const char *dacp_id) {
+    ensure_lock();
+    char lowered_id[64] = {0};
+    if (dacp_id) {
+        size_t k = 0;
+        for (; dacp_id[k] && k < sizeof(lowered_id) - 1; k++) {
+            lowered_id[k] = (char)tolower((unsigned char)dacp_id[k]);
+        }
+        lowered_id[k] = '\0';
+    }
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < MAX_DACP_SNOOP; i++) {
+        if (!lowered_id[0] || strcmp(g_snoop_dacp[i].id, lowered_id) == 0) {
+            memset(&g_snoop_dacp[i], 0, sizeof(g_snoop_dacp[i]));
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
 int mdns_resolve_dacp(const char *dacp_id, char *out_ip, int ip_cap, uint16_t *out_port) {
     if (!dacp_id || dacp_id[0] == '\0' || !out_ip || !out_port) return 0;
 
@@ -461,28 +561,35 @@ int mdns_resolve_dacp(const char *dacp_id, char *out_ip, int ip_cap, uint16_t *o
 
     ensure_lock();
     EnterCriticalSection(&g_lock);
-    snprintf(g_snoop_dacp_id, sizeof(g_snoop_dacp_id), "%s", lowered_id);
-    g_snoop_dacp_ip[0] = '\0';
-    g_snoop_dacp_port = 0;
+    int cached = snoop_dacp_find_locked(lowered_id, out_ip, ip_cap, out_port);
     LeaveCriticalSection(&g_lock);
+    if (cached) return 1;
 
     char inst[96];
     snprintf(inst, sizeof(inst), "iTunes_Ctrl_%s", dacp_id);
 
     uint8_t qpkt[256];
     memset(qpkt, 0, sizeof(qpkt));
-    qpkt[4] = 0x00; qpkt[5] = 0x01; /* QDCOUNT = 1 */
+    qpkt[4] = 0x00; qpkt[5] = 0x01;
     int pos = 12;
     if (put_service_instance(qpkt, &pos, sizeof(qpkt), inst, "_dacp._tcp") != 0) return 0;
     if (put_u16(qpkt, &pos, sizeof(qpkt), 33) != 0) return 0;     /* QTYPE = SRV */
     if (put_u16(qpkt, &pos, sizeof(qpkt), 0x8001) != 0) return 0; /* QCLASS = IN + QU */
+
+    uint8_t qpkt_ptr[128];
+    memset(qpkt_ptr, 0, sizeof(qpkt_ptr));
+    qpkt_ptr[4] = 0x00; qpkt_ptr[5] = 0x01;
+    int pos_ptr = 12;
+    int has_ptr = (put_service_type(qpkt_ptr, &pos_ptr, sizeof(qpkt_ptr), "_dacp._tcp") == 0 &&
+                   put_u16(qpkt_ptr, &pos_ptr, sizeof(qpkt_ptr), 12) == 0 &&
+                   put_u16(qpkt_ptr, &pos_ptr, sizeof(qpkt_ptr), 0x8001) == 0);
 
     SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock == INVALID_SOCKET) return 0;
 
     int ttl_val = 255;
     setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl_val, sizeof(ttl_val));
-    DWORD tv = 280;
+    DWORD tv = 260;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
 
     struct sockaddr_in mcast;
@@ -497,29 +604,38 @@ int mdns_resolve_dacp(const char *dacp_id, char *out_ip, int ip_cap, uint16_t *o
     uint8_t rbuf[1500];
     int found = 0;
 
-    for (int attempt = 0; attempt < 2 && !found; attempt++) {
+    for (int attempt = 0; attempt < 3 && !found; attempt++) {
+        uint8_t qclass_hi = (attempt == 0) ? 0x80 : 0x00; /* QU en intento 0, QM multicast en 1 y 2 */
+        qpkt[pos - 2] = qclass_hi;
+        if (has_ptr) qpkt_ptr[pos_ptr - 2] = qclass_hi;
+
         for (int i = 0; i < ip_count; i++) {
             struct in_addr if_addr;
             if_addr.s_addr = ips[i];
             setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&if_addr, sizeof(if_addr));
             sendto(sock, (const char *)qpkt, pos, 0, (const struct sockaddr *)&mcast, sizeof(mcast));
+            if (has_ptr) {
+                sendto(sock, (const char *)qpkt_ptr, pos_ptr, 0, (const struct sockaddr *)&mcast, sizeof(mcast));
+            }
         }
 
         ULONGLONG t0 = GetTickCount64();
-        while (GetTickCount64() - t0 < 320) {
+        while (GetTickCount64() - t0 < 360) {
             struct sockaddr_in from;
             int fromlen = sizeof(from);
             int n = recvfrom(sock, (char *)rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from, &fromlen);
-            if (n > 12 && parse_dacp_response(rbuf, n, &from, lowered_id, out_ip, ip_cap, out_port)) {
-                found = 1;
-                break;
+            if (n > 12) {
+                char fid[64] = {0};
+                if (parse_dacp_response(rbuf, n, &from, lowered_id, out_ip, ip_cap, out_port, fid, sizeof(fid))) {
+                    EnterCriticalSection(&g_lock);
+                    snoop_dacp_store_locked(fid[0] ? fid : lowered_id, out_ip, *out_port);
+                    LeaveCriticalSection(&g_lock);
+                    found = 1;
+                    break;
+                }
             }
             EnterCriticalSection(&g_lock);
-            if (g_snoop_dacp_port > 0 && g_snoop_dacp_ip[0] != '\0') {
-                snprintf(out_ip, (size_t)ip_cap, "%s", g_snoop_dacp_ip);
-                *out_port = g_snoop_dacp_port;
-                found = 1;
-            }
+            found = snoop_dacp_find_locked(lowered_id, out_ip, ip_cap, out_port);
             LeaveCriticalSection(&g_lock);
             if (found) break;
         }
@@ -528,7 +644,6 @@ int mdns_resolve_dacp(const char *dacp_id, char *out_ip, int ip_cap, uint16_t *o
     closesocket(sock);
     return found;
 }
-
 DNSSD_EXPORT void DNSSD_API TXTRecordCreate(TXTRecordRef *txtRecord, uint16_t bufferLen, void *buffer) {
     if (!txtRecord) return;
     txtRecord->len = 0;

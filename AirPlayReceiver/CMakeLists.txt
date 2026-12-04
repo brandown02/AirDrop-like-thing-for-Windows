@@ -79,13 +79,13 @@ target_link_options(AirPlayStage2 PRIVATE
 
 set_target_properties(AirPlayStage2 PROPERTIES OUTPUT_NAME "AirPlayReceiver")
 target_link_libraries(AirPlayStage2 PRIVATE
-    ${PLIST_STATIC_LIBRARIES}
-    ${OPENSSL_STATIC_LIBRARIES}
     "${FFMPEG_DIR}/lib/libavformat.a"
     "${FFMPEG_DIR}/lib/libavcodec.a"
     "${FFMPEG_DIR}/lib/libswscale.a"
     "${FFMPEG_DIR}/lib/libswresample.a"
     "${FFMPEG_DIR}/lib/libavutil.a"
+    ${PLIST_STATIC_LIBRARIES}
+    ${OPENSSL_STATIC_LIBRARIES}
     d3d11
     dxgi
     d3dcompiler

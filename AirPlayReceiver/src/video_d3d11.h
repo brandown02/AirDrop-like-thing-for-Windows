@@ -24,6 +24,10 @@ int  video_on_music_metadata(const char *title, const char *artist, const char *
 void video_on_music_coverart(const uint8_t *bytes, int len);
 void video_on_music_progress(uint32_t start, uint32_t curr, uint32_t end);
 void video_on_music_volume(float frac);
+void video_on_music_volume_local(float frac);
+void video_on_iphone_volume_report(float frac);
+int  video_is_idle(void);
+int  video_wants_music_wakeup(void);
 void video_on_music_paused(void);
 typedef void (*VideoSessionCloseCb)(void);
 void video_set_session_close_cb(VideoSessionCloseCb cb);
