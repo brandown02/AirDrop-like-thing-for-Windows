@@ -16,7 +16,7 @@ file(GLOB UXPLAY_CORE     "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/*.c")
 file(GLOB UXPLAY_PLAYFAIR "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/playfair/*.c")
 file(GLOB UXPLAY_LLHTTP   "${CMAKE_CURRENT_SOURCE_DIR}/uxplay/lib/llhttp/*.c")
 
-add_executable(AirPlayStage2
+add_executable(AirPlayStage2 WIN32
     src/main.cpp
     src/config.cpp
     src/dacp_client.cpp

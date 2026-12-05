@@ -16,13 +16,13 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "AirPlay Receiver"
+            VALUE "CompanyName", "brandown02"
             VALUE "FileDescription", "AirPlay Receiver for Windows"
-            VALUE "FileVersion", "1.2.0.0"
-            VALUE "InternalName", "AirPlayStage2"
-            VALUE "OriginalFilename", "AirPlayStage2.exe"
+            VALUE "FileVersion", "3.2.0.0"
+            VALUE "InternalName", "AirPlayReceiver"
+            VALUE "OriginalFilename", "AirPlayReceiver.exe"
             VALUE "ProductName", "AirPlay Receiver"
-            VALUE "ProductVersion", "1.2.0.0"
+            VALUE "ProductVersion", "3.2.0.0"
         END
     END
     BLOCK "VarFileInfo"
