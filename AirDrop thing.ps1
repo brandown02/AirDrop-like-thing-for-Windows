@@ -74,6 +74,79 @@ $airPlayRunRegPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $airPlayRunRegName  = "AirDrop_AirPlay"
 $TaskNameSMB  = "AirDrop (SMB)"
 $TaskNameHTTP = "AirDrop (HTTP)"
+$TaskNameAirPlay = "AirDrop (AirPlay)"
+
+function Set-AirPlayStartupTask {
+    param(
+        [string]$TaskName,
+        [string]$ExePath,
+        [string]$WorkDir,
+        [string]$LegacyRegPath,
+        [string]$LegacyRegName
+    )
+    if ($LegacyRegPath -and $LegacyRegName) {
+        Remove-ItemProperty -Path $LegacyRegPath -Name $LegacyRegName -ErrorAction SilentlyContinue
+    }
+    $usr = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    try {
+        if ($isAdmin) {
+            $act = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $WorkDir
+            $trg = New-ScheduledTaskTrigger -AtLogOn -User $usr
+            $trg.Delay = 'PT3S'
+            $prn = New-ScheduledTaskPrincipal -UserId $usr -LogonType Interactive -RunLevel Limited
+            $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+            Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trg -Principal $prn -Settings $set -Force | Out-Null
+        } else {
+            $eTn  = $TaskName.Replace("'", "''")
+            $eExe = $ExePath.Replace("'", "''")
+            $eWd  = $WorkDir.Replace("'", "''")
+            $eUsr = $usr.Replace("'", "''")
+            $cmd  = @"
+`$act = New-ScheduledTaskAction -Execute '$eExe' -WorkingDirectory '$eWd'
+`$trg = New-ScheduledTaskTrigger -AtLogOn -User '$eUsr'
+`$trg.Delay = 'PT3S'
+`$prn = New-ScheduledTaskPrincipal -UserId '$eUsr' -LogonType Interactive -RunLevel Limited
+`$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '$eTn' -Action `$act -Trigger `$trg -Principal `$prn -Settings `$set -Force | Out-Null
+"@
+            $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
+            $pr  = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", $enc) -Verb RunAs -Wait -PassThru
+            if ($pr.ExitCode -ne 0) { return $false }
+        }
+        return ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue))
+    } catch {
+        return $false
+    }
+}
+
+function Remove-AirPlayStartupTask {
+    param(
+        [string]$TaskName,
+        [string]$LegacyRegPath,
+        [string]$LegacyRegName
+    )
+    if ($LegacyRegPath -and $LegacyRegName) {
+        Remove-ItemProperty -Path $LegacyRegPath -Name $LegacyRegName -ErrorAction SilentlyContinue
+    }
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $existing) { return $true }
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    try {
+        if ($isAdmin) {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        } else {
+            $eTn = $TaskName.Replace("'", "''")
+            $cmd = "Unregister-ScheduledTask -TaskName '$eTn' -Confirm:`$false -ErrorAction SilentlyContinue"
+            $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
+            $pr  = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", $enc) -Verb RunAs -Wait -PassThru
+            if ($pr.ExitCode -ne 0) { return $false }
+        }
+        return ($null -eq (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue))
+    } catch {
+        return $false
+    }
+}
 $isInstalled  = if ($PSCommandPath) { ((Split-Path $PSCommandPath -Parent) -eq $appDataFolder) } else { $false }
 
 # ==========================================================
@@ -1254,7 +1327,7 @@ function Invoke-AirDropUninstall {
 
     # Limpieza de claves HKCU del usuario actual (fuera del proceso elevado para evitar desajustes de perfil)
     Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+    Remove-AirPlayStartupTask -TaskName $TaskNameAirPlay -LegacyRegPath $airPlayRunRegPath -LegacyRegName $airPlayRunRegName | Out-Null
     Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\AirDrop.App' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $uninstallRegPath -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $startMenuPath) { Remove-Item $startMenuPath -Force -ErrorAction SilentlyContinue }
@@ -5322,8 +5395,8 @@ function Test-AirPlayInstalled {
 
 function Test-AirPlayStartupEnabled {
     try {
-        $prop = Get-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
-        return ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.$airPlayRunRegName))
+        $t = Get-ScheduledTask -TaskName $TaskNameAirPlay -ErrorAction SilentlyContinue
+        return ($null -ne $t)
     } catch { return $false }
 }
 
@@ -5344,7 +5417,7 @@ function Start-AirPlayModuleIfNeeded {
     $procName = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
     $running  = Get-Process -Name $procName -ErrorAction SilentlyContinue
     if (-not $running) {
-        Start-Process conhost.exe -ArgumentList "--headless `"$airPlayExePath`""
+        Start-Process -FilePath $airPlayExePath
     }
 }
 function Actualizar-UIAirPlay {
@@ -5541,7 +5614,7 @@ function Remove-AirPlayModule {
         Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Wait-Wpf -Milliseconds 250
 
-        Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+        Remove-AirPlayStartupTask -TaskName $TaskNameAirPlay -LegacyRegPath $airPlayRunRegPath -LegacyRegName $airPlayRunRegName | Out-Null
         foreach ($f in @($airPlayExePath, $airPlayVbsPath, $airPlayCfgPath, $airPlayLogPath, $airPlayKeyPath, ($airPlayExePath + ".tmp"))) {
             if (Test-Path -LiteralPath $f -PathType Leaf) {
                 Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
@@ -5574,14 +5647,20 @@ if ($ChkAirPlayWindows) {
             return
         }
         if ([bool]$ChkAirPlayWindows.IsChecked) {
-            if (-not (Test-Path -Path $airPlayRunRegPath)) { New-Item -Path $airPlayRunRegPath -Force | Out-Null }
-            Set-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -Value "conhost.exe --headless `"$airPlayExePath`""
-            if (Test-Path -LiteralPath $airPlayVbsPath -PathType Leaf) {
-                Remove-Item -LiteralPath $airPlayVbsPath -Force -ErrorAction SilentlyContinue
+            $okTask = Set-AirPlayStartupTask -TaskName $TaskNameAirPlay -ExePath $airPlayExePath -WorkDir $appDataFolder -LegacyRegPath $airPlayRunRegPath -LegacyRegName $airPlayRunRegName
+            if ($okTask) {
+                if (Test-Path -LiteralPath $airPlayVbsPath -PathType Leaf) {
+                    Remove-Item -LiteralPath $airPlayVbsPath -Force -ErrorAction SilentlyContinue
+                }
+                Start-AirPlayModuleIfNeeded
+            } else {
+                $ChkAirPlayWindows.IsChecked = (Test-AirPlayStartupEnabled)
             }
-            Start-AirPlayModuleIfNeeded
         } else {
-            Remove-ItemProperty -Path $airPlayRunRegPath -Name $airPlayRunRegName -ErrorAction SilentlyContinue
+            $okDel = Remove-AirPlayStartupTask -TaskName $TaskNameAirPlay -LegacyRegPath $airPlayRunRegPath -LegacyRegName $airPlayRunRegName
+            if (-not $okDel) {
+                $ChkAirPlayWindows.IsChecked = (Test-AirPlayStartupEnabled)
+            }
         }
     })
 }
