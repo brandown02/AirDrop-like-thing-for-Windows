@@ -18,6 +18,9 @@ typedef struct {
     int  volume_pct;      /* ultimo volumen usado (0..100) */
     int  win_cx;          /* centro X de la ventana (-99999 = centrado) */
     int  win_cy;          /* centro Y de la ventana (-99999 = centrado) */
+    int  mirror_win_long; /* lado largo manual de Mirroring (0 = auto) */
+    int  url_win_w;       /* ancho manual de Video URL (0 = auto) */
+    int  music_win_h;     /* alto manual de Musica (0 = auto) */
 } AirPlayConfig;
 
 void config_defaults(AirPlayConfig *cfg);

@@ -319,6 +319,53 @@ static volatile LONG g_raw_pcm_mode = 0;
 static volatile LONG g_wasapi_pad_ms = 0;
 static float g_raw_cur_gain = 1.0f;
 
+static const GUID kIID_IMMNotificationClient = { 0x7991eec9, 0x7e89, 0x4d85, { 0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0 } };
+
+class WasapiDevNotif : public IMMNotificationClient {
+    volatile LONG m_ref;
+    volatile LONG m_changed;
+public:
+    WasapiDevNotif() : m_ref(1), m_changed(0) {}
+    virtual ~WasapiDevNotif() {}
+
+    int consume_changed(void) {
+        return InterlockedExchange(&m_changed, 0) ? 1 : 0;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = NULL;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIID_IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return (ULONG)InterlockedIncrement(&m_ref);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && (role == eConsole || role == eMultimedia)) {
+            InterlockedExchange(&m_changed, 1);
+        }
+        return S_OK;
+    }
+};
+
 static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     (void)arg;
     timeBeginPeriod(1);
@@ -328,10 +375,18 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     int com_init = SUCCEEDED(hr);
 
     IMMDeviceEnumerator *enumerator = NULL;
+    WasapiDevNotif *dev_notif = NULL;
+    int notif_reg = 0;
     hr = CoCreateInstance(CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void **)&enumerator);
     if (FAILED(hr) || !enumerator) goto exit_thread;
 
+    dev_notif = new WasapiDevNotif();
+    if (dev_notif && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(dev_notif))) {
+        notif_reg = 1;
+    }
+
     while (g_a.running) {
+        if (dev_notif) dev_notif->consume_changed();
         IMMDevice *device = NULL;
         IAudioClient *client = NULL;
         IAudioRenderClient *render = NULL;
@@ -552,18 +607,24 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
                 }
             }
 
-            /* Comprobar cambio de salida predeterminada cada 2.5s despues de alimentar el buffer */
-            ULONGLONG now_ms = GetTickCount64();
-            if (now_ms - last_dev_check >= 2500) {
-                last_dev_check = now_ms;
+            /* Deteccion instantanea por evento de cambio de salida predeterminada (fallback 2.5s si falla registro) */
+            int check_default = (dev_notif && dev_notif->consume_changed()) ? 1 : 0;
+            if (!check_default && !notif_reg) {
+                ULONGLONG now_ms = GetTickCount64();
+                if (now_ms - last_dev_check >= 2500) {
+                    last_dev_check = now_ms;
+                    check_default = 1;
+                }
+            }
+            if (check_default) {
                 IMMDevice *probe = NULL;
                 if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &probe)) && probe) {
                     LPWSTR probe_id = NULL;
                     if (SUCCEEDED(probe->GetId(&probe_id)) && probe_id) {
                         if (!active_dev_id || wcscmp(probe_id, active_dev_id) != 0) {
-                            printf("[AUDIO] Dispositivo de salida predeterminado cambiado; migrando WASAPI...\n");
+                            printf("[AUDIO] Dispositivo de salida predeterminado cambiado; migrando WASAPI al instante...\n");
                             fflush(stdout);
-                            reopen_device = 1;
+                            reopen_device = 2;
                         }
                         CoTaskMemFree(probe_id);
                     }
@@ -579,10 +640,14 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
         client->Release();
         if (active_dev_id) CoTaskMemFree(active_dev_id);
         device->Release();
-        if (reopen_device && g_a.running) Sleep(80);
+        if (reopen_device && g_a.running) Sleep(reopen_device == 2 ? 15 : 80);
     }
 
 exit_thread:
+    if (notif_reg && enumerator && dev_notif) {
+        enumerator->UnregisterEndpointNotificationCallback(dev_notif);
+    }
+    if (dev_notif) dev_notif->Release();
     if (enumerator) enumerator->Release();
     if (com_init) CoUninitialize();
     timeEndPeriod(1);
@@ -804,13 +869,37 @@ extern "C" int audio_get_buffered_ms(void) {
 extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct) {
     if (!data || len <= 0 || !g_a.locks_ready) return;
     InterlockedExchange(&g_raw_pcm_mode, 0);
-    g_a.last_pkt_ms = GetTickCount64();
+    ULONGLONG now_ms = GetTickCount64();
+    ULONGLONG prev_ms = g_a.last_pkt_ms;
+    g_a.last_pkt_ms = now_ms;
     InterlockedIncrement(&g_a.diag_rx_pkts);
 
     int is_music = (ct != 8) ? 1 : 0;
+    int resumed_after_gap = (prev_ms != 0 && (now_ms - prev_ms) > 2500) ? 1 : 0;
+    if (resumed_after_gap) {
+        EnterCriticalSection(&g_a.ring_lock);
+        ring_clear_locked();
+        LeaveCriticalSection(&g_a.ring_lock);
+        InterlockedExchange(&g_a.flush_req, 1);
+    }
 
     EnterCriticalSection(&g_a.dec_lock);
-    if (ct != g_a.active_ct) {
+    static int s_consec_av_err = 0;
+    if (resumed_after_gap && ct != 1) {
+        s_consec_av_err = 0;
+        if (g_a.swr_ctx) {
+            swr_set_compensation(g_a.swr_ctx, 0, 44100);
+            g_a.last_comp_delta = 0;
+        }
+        printf("[AUDIO] Reanudacion tras pausa larga (%llu ms); reiniciando decodificador ct=%u...\n",
+               (unsigned long long)(now_ms - prev_ms), (unsigned)ct);
+        fflush(stdout);
+        if (open_audio_decoder(ct) != 0) {
+            LeaveCriticalSection(&g_a.dec_lock);
+            return;
+        }
+    } else if (ct != g_a.active_ct) {
+        s_consec_av_err = 0;
         if (open_audio_decoder(ct) != 0) {
             LeaveCriticalSection(&g_a.dec_lock);
             return;
@@ -831,9 +920,16 @@ extern "C" void audio_feed_packet(const uint8_t *data, int len, unsigned char ct
             ret = avcodec_send_packet(g_a.codec_ctx, g_a.av_pkt);
         }
         if (ret == 0) {
+            s_consec_av_err = 0;
             audio_drain_frames_locked(is_music);
         } else if (ret != AVERROR(EAGAIN)) {
             InterlockedExchange(&g_a.diag_last_av_err, ret);
+            if (++s_consec_av_err >= 4) {
+                s_consec_av_err = 0;
+                printf("[AUDIO] Reabriendo decodificador ct=%u tras errores consecutivos (%d)...\n", (unsigned)ct, ret);
+                fflush(stdout);
+                open_audio_decoder(ct);
+            }
         }
         av_packet_unref(g_a.av_pkt);
     }

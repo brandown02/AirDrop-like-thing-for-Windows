@@ -64,6 +64,12 @@ struct MusicState {
     double current_elapsed_sec;
     double last_elapsed_time;
     ULONGLONG track_changed_ms;
+    ULONGLONG last_progress_ms;
+    uint32_t last_prog_start;
+    uint32_t last_prog_end;
+    uint32_t prev_prog_start;
+    uint32_t prev_prog_end;
+    int had_prev_track_progress;
     ULONGLONG optimistic_until_ms;
     ULONGLONG vol_lock_until_ms;
     ULONGLONG pause_pending_since_ms;
@@ -973,15 +979,25 @@ extern "C" int music_ui_set_metadata(const char *title, const char *artist, cons
 
     EnterCriticalSection(&g_m.lock);
     if (strcmp(g_m.title, nt) != 0 || strcmp(g_m.artist, na) != 0 || strcmp(g_m.album, nal) != 0) {
+        int was_empty = (g_m.title[0] == '\0');
         changed = 1;
         snprintf(g_m.title, sizeof(g_m.title), "%s", nt);
         snprintf(g_m.artist, sizeof(g_m.artist), "%s", na);
         snprintf(g_m.album, sizeof(g_m.album), "%s", nal);
 
         ULONGLONG now_ms = GetTickCount64();
-        g_m.has_progress = 0;
-        g_m.current_elapsed_sec = 0.0;
-        g_m.last_elapsed_time = qpc_sec();
+        int keep_initial_prog = (was_empty && g_m.has_progress && g_m.last_progress_ms != 0 &&
+                                 (now_ms - g_m.last_progress_ms) < 4000);
+        if (!keep_initial_prog) {
+            if (g_m.has_progress) {
+                g_m.prev_prog_start = g_m.last_prog_start;
+                g_m.prev_prog_end = g_m.last_prog_end;
+                g_m.had_prev_track_progress = 1;
+            }
+            g_m.has_progress = 0;
+            g_m.current_elapsed_sec = 0.0;
+            g_m.last_elapsed_time = qpc_sec();
+        }
         g_m.track_changed_ms = now_ms;
         g_m.skip_grace_until_ms = now_ms + 1100;
         if (g_m.pause_pending_since_ms != 0) g_m.pause_pending_since_ms = now_ms;
@@ -1058,21 +1074,33 @@ extern "C" void music_ui_set_progress(uint32_t start, uint32_t curr, uint32_t en
     if (!g_m.lock_ready) return;
     EnterCriticalSection(&g_m.lock);
     ULONGLONG now_ms = GetTickCount64();
-    if (end > start) {
-        double dur = (double)(end - start) / 44100.0;
-        double el = (curr >= start) ? ((double)(curr - start) / 44100.0) : 0.0;
+    uint32_t span = end - start;
+    if (span > 0 && span < (44100u * 3600u * 12u)) {
+        double dur = (double)span / 44100.0;
+        uint32_t rel = curr - start;
+        double el = (rel <= span + 44100u * 5u) ? ((double)rel / 44100.0) : 0.0;
         if (el > dur) el = dur;
 
-        if (!g_m.has_progress && g_m.history.size() > 1 &&
-            (now_ms - g_m.track_changed_ms) < 1200 && el > 8.0) {
-            LeaveCriticalSection(&g_m.lock);
-            return;
+        if (!g_m.has_progress && g_m.had_prev_track_progress &&
+            (now_ms - g_m.track_changed_ms) < 1200) {
+            int64_t ds = (int64_t)start - (int64_t)g_m.prev_prog_start;
+            int64_t de = (int64_t)end - (int64_t)g_m.prev_prog_end;
+            if (ds < 0) ds = -ds;
+            if (de < 0) de = -de;
+            if (ds < 22050 && de < 22050) {
+                LeaveCriticalSection(&g_m.lock);
+                return;
+            }
         }
 
         g_m.duration_sec = dur;
         g_m.current_elapsed_sec = el;
         g_m.last_elapsed_time = qpc_sec();
+        g_m.last_progress_ms = now_ms;
+        g_m.last_prog_start = start;
+        g_m.last_prog_end = end;
         g_m.has_progress = 1;
+        g_m.is_animating = 1;
     } else {
         g_m.has_progress = 0;
     }
@@ -1480,6 +1508,8 @@ extern "C" void music_ui_clear(void) {
     g_m.album[0] = '\0';
     g_m.has_progress = 0;
     g_m.current_elapsed_sec = 0.0;
+    g_m.last_progress_ms = 0;
+    g_m.had_prev_track_progress = 0;
     g_m.is_playing = 1;
     g_m.optimistic_until_ms = 0;
     g_m.vol_lock_until_ms = 0;

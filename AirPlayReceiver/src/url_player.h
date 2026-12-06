@@ -36,6 +36,8 @@ float url_player_playlist_remove(void);
 int   url_player_is_active(void);
 void  url_player_get_playback_info(double *duration, double *position, float *rate, int *ready, int *finished);
 
+int   url_player_is_paused(void);
+void  url_player_toggle_subtitles(void);
 void  url_player_hud_wake(void);
 void  url_player_hud_set_viewport(int w, int h, int is_fullscreen, int is_topmost);
 int   url_player_hud_hit_test(float ux, float uy);

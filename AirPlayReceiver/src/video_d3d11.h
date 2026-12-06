@@ -14,8 +14,11 @@ typedef void (*VideoExitRequestedCb)(void);
 int  video_init(const char *window_title, const char *cfg_path, const AirPlayConfig *initial_cfg,
                 VideoConfigChangedCb on_cfg_change, VideoExitRequestedCb on_exit_req);
 void video_apply_config(const AirPlayConfig *cfg);
+int  video_set_codec_mode(int is_hevc);
 void video_feed_h264(const uint8_t *data, int len);
 void video_feed_bgra_url(const uint8_t *bgra, int w, int h, int stride);
+void video_feed_yuv420_url(const uint8_t *y, int y_ls, const uint8_t *u, int u_ls, const uint8_t *v, int v_ls,
+                           int w, int h, int full_range, int is_601);
 void video_on_url_started(void);
 void video_on_url_stopped(void);
 void video_flush_decoder(void);
@@ -34,6 +37,7 @@ void video_set_session_close_cb(VideoSessionCloseCb cb);
 void video_on_music_resumed(void);
 void video_on_connecting(void);
 void video_on_disconnect(void);
+int  video_consume_power_resume(void);
 void video_destroy(void);
 
 #ifdef __cplusplus

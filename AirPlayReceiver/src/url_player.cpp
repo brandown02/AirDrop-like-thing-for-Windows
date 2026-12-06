@@ -41,6 +41,12 @@ static void up_log(const char *fmt, ...) {
     airplay_diag_url(buf);
 }
 
+struct UpSubCue {
+    double start_s;
+    double end_s;
+    std::wstring text;
+};
+
 struct UrlPlayerState {
     CRITICAL_SECTION lock;
     int lock_ready;
@@ -48,6 +54,10 @@ struct UrlPlayerState {
     volatile LONG active;
     volatile LONG stop_req;
     volatile LONG generation;
+    std::vector<UpSubCue> subs;
+    LONG subs_gen;
+    int subs_enabled;
+    int last_sub_idx;
 
     std::string url;
     double start_pos;
@@ -663,18 +673,20 @@ static DWORD WINAPI up_video_thread(LPVOID param) {
                     delay = 0.0;
                     dropped_streak = 0;
                 }
-                if (delay > 0.004) {
+                if (delay > 0.001) {
                     dropped_streak = 0;
                     double target_wall = now_s + delay;
                     while (!g_up.stop_req && g_up.generation == s->my_gen) {
                         double rem = target_wall - up_qpc_sec();
-                        if (rem <= 0.002) break;
+                        if (rem <= 0.0004) break;
                         int brk = 0;
                         EnterCriticalSection(&g_up.lock);
                         brk = g_up.paused;
                         LeaveCriticalSection(&g_up.lock);
                         if (brk || s->vq.serial != local_serial) break;
-                        Sleep(rem > 0.012 ? 8 : 2);
+                        if (rem > 0.014) Sleep(8);
+                        else if (rem > 0.002) Sleep(1);
+                        else Sleep(0);
                     }
                 } else if (delay < -0.15 && dropped_streak < 12) {
                     dropped_streak++;
@@ -701,7 +713,15 @@ static DWORD WINAPI up_video_thread(LPVOID param) {
                 int cs = (v_frame->colorspace == AVCOL_SPC_BT470BG || v_frame->colorspace == AVCOL_SPC_SMPTE170M)
                          ? SWS_CS_ITU601 : SWS_CS_ITU709;
 
-                if (!sws || sws_w != w || sws_h != h || sws_fmt != (int)src_fmt || sws_range != src_range || sws_cs != cs) {
+                if (src_fmt == AV_PIX_FMT_YUV420P && (w & 1) == 0 && (h & 1) == 0 &&
+                    v_frame->data[1] != NULL && v_frame->data[2] != NULL) {
+                    video_feed_yuv420_url(
+                        v_frame->data[0], v_frame->linesize[0],
+                        v_frame->data[1], v_frame->linesize[1],
+                        v_frame->data[2], v_frame->linesize[2],
+                        w, h, src_range, (cs == SWS_CS_ITU601) ? 1 : 0
+                    );
+                } else if (!sws || sws_w != w || sws_h != h || sws_fmt != (int)src_fmt || sws_range != src_range || sws_cs != cs) {
                     if (sws) sws_freeContext(sws);
                     sws = sws_getContext(w, h, src_fmt, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
                     if (sws) {
@@ -711,7 +731,8 @@ static DWORD WINAPI up_video_thread(LPVOID param) {
                         sws_w = w; sws_h = h; sws_fmt = (int)src_fmt; sws_range = src_range; sws_cs = cs;
                     }
                 }
-                if (sws) {
+                if (!(src_fmt == AV_PIX_FMT_YUV420P && (w & 1) == 0 && (h & 1) == 0 &&
+                      v_frame->data[1] != NULL && v_frame->data[2] != NULL) && sws) {
                     if (w != bgra_w || h != bgra_h || !bgra) {
                         free(bgra);
                         bgra = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
@@ -1419,6 +1440,128 @@ static std::string up_hls_build_slice(UpHlsLocalProxy *p, double target_sec, dou
     return std::string(ubuf);
 }
 
+static double up_parse_vtt_ts(const std::string &tok) {
+    int a = 0, b = 0, c = 0, ms = 0;
+    std::string s = up_trim(tok);
+    for (size_t i = 0; i < s.size(); i++) if (s[i] == ',') s[i] = '.';
+    if (sscanf(s.c_str(), "%d:%d:%d.%d", &a, &b, &c, &ms) == 4) return a * 3600.0 + b * 60.0 + c + ms / 1000.0;
+    if (sscanf(s.c_str(), "%d:%d.%d", &a, &b, &ms) == 3) return a * 60.0 + b + ms / 1000.0;
+    if (sscanf(s.c_str(), "%d:%d:%d", &a, &b, &c) == 3) return a * 3600.0 + b * 60.0 + c;
+    if (sscanf(s.c_str(), "%d:%d", &a, &b) == 2) return a * 60.0 + b;
+    return -1.0;
+}
+
+static std::wstring up_utf8_to_wide_clean(const std::string &raw) {
+    std::string clean;
+    clean.reserve(raw.size());
+    int in_tag = 0;
+    for (size_t i = 0; i < raw.size(); i++) {
+        char ch = raw[i];
+        if (ch == '<') { in_tag = 1; continue; }
+        if (ch == '>') { in_tag = 0; continue; }
+        if (!in_tag) clean.push_back(ch);
+    }
+    clean = up_trim(clean);
+    if (clean.empty()) return L"";
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, clean.c_str(), -1, NULL, 0);
+    if (wlen <= 1) return L"";
+    std::wstring ws((size_t)(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, clean.c_str(), -1, &ws[0], wlen);
+    return ws;
+}
+
+static void up_parse_vtt_text(const std::string &body, std::vector<UpSubCue> &out) {
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t nl = body.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? body.size() : nl;
+        std::string line = up_trim(body.substr(pos, end - pos));
+        pos = (nl == std::string::npos) ? body.size() : (nl + 1);
+        size_t arrow = line.find("-->");
+        if (arrow == std::string::npos) continue;
+
+        double st = up_parse_vtt_ts(line.substr(0, arrow));
+        std::string rest = up_trim(line.substr(arrow + 3));
+        size_t sp = rest.find_first_of(" \t");
+        double en = up_parse_vtt_ts(sp == std::string::npos ? rest : rest.substr(0, sp));
+        if (st < 0.0 || en <= st) continue;
+
+        std::string txt;
+        while (pos < body.size()) {
+            size_t nl2 = body.find('\n', pos);
+            size_t end2 = (nl2 == std::string::npos) ? body.size() : nl2;
+            std::string l2 = up_trim(body.substr(pos, end2 - pos));
+            pos = (nl2 == std::string::npos) ? body.size() : (nl2 + 1);
+            if (l2.empty()) break;
+            if (!txt.empty()) txt.push_back('\n');
+            txt += l2;
+        }
+        std::wstring wt = up_utf8_to_wide_clean(txt);
+        if (!wt.empty()) {
+            if (!out.empty() && fabs(out.back().start_s - st) < 0.05 && out.back().text == wt) {
+                if (en > out.back().end_s) out.back().end_s = en;
+            } else {
+                out.push_back(UpSubCue{ st, en, wt });
+            }
+        }
+    }
+}
+
+struct UpVttJob {
+    std::string uri;
+    LONG gen;
+};
+
+static DWORD WINAPI up_vtt_loader_thread(LPVOID param) {
+    UpVttJob *job = (UpVttJob *)param;
+    if (!job) return 0;
+    std::string uri = job->uri;
+    LONG gen = job->gen;
+    delete job;
+
+    std::string body, final_u;
+    if (!up_http_get_text(uri, body, final_u)) return 0;
+    if (g_up.stop_req || g_up.generation != gen) return 0;
+
+    std::vector<UpSubCue> cues;
+    if (body.find("#EXTM3U") != std::string::npos) {
+        size_t pos = 0;
+        int fetched = 0;
+        while (pos < body.size() && !g_up.stop_req && g_up.generation == gen && fetched < 400) {
+            size_t nl = body.find('\n', pos);
+            size_t end = (nl == std::string::npos) ? body.size() : nl;
+            std::string line = up_trim(body.substr(pos, end - pos));
+            pos = (nl == std::string::npos) ? body.size() : (nl + 1);
+            if (line.empty() || line[0] == '#') continue;
+            std::string seg_u = up_resolve_url(final_u, line);
+            std::string seg_b, seg_f;
+            if (up_http_get_text(seg_u, seg_b, seg_f)) {
+                up_parse_vtt_text(seg_b, cues);
+                fetched++;
+            }
+        }
+    } else {
+        up_parse_vtt_text(body, cues);
+    }
+
+    if (!cues.empty() && !g_up.stop_req && g_up.generation == gen && g_up.lock_ready) {
+        size_t loaded_n = 0;
+        EnterCriticalSection(&g_up.lock);
+        if (g_up.generation == gen) {
+            if (g_up.subs_gen != gen) g_up.subs_enabled = 1;
+            g_up.subs.swap(cues);
+            g_up.subs_gen = gen;
+            g_up.last_sub_idx = -1;
+            loaded_n = g_up.subs.size();
+        }
+        LeaveCriticalSection(&g_up.lock);
+        if (loaded_n > 0) {
+            up_log("Subtitulos WebVTT cargados: %u lineas (tecla S para activar/desactivar)", (unsigned)loaded_n);
+        }
+    }
+    return 0;
+}
+
 static int up_hls_proxy_prepare(UpHlsLocalProxy *p, const std::string &url, LONG my_gen) {
     p->cs_ready = 0;
     p->listen_sock = INVALID_SOCKET;
@@ -1443,12 +1586,16 @@ static int up_hls_proxy_prepare(UpHlsLocalProxy *p, const std::string &url, LONG
 
     if (body.find("#EXT-X-STREAM-INF:") != std::string::npos) {
         struct AudOpt { std::string group; std::string uri; int is_def; };
+        struct SubOpt { std::string uri; int score; };
         std::vector<AudOpt> auds;
+        std::vector<SubOpt> subs_opts;
         std::string best_v_uri, best_v_aud;
         int best_score = -1;
+        double best_fps = -1.0;
         long long best_bw = -1;
         int expect_uri = 0;
         int cur_score = 0;
+        double cur_fps = 0.0;
         long long cur_bw = 0;
         std::string cur_aud;
 
@@ -1469,9 +1616,20 @@ static int up_hls_proxy_prepare(UpHlsLocalProxy *p, const std::string &url, LONG
                     ao.uri = up_resolve_url(final_url, uri);
                     ao.is_def = (up_extract_attr(line, "DEFAULT") == "YES") ? 1 : 0;
                     auds.push_back(ao);
+                } else if (tp == "SUBTITLES" && !uri.empty()) {
+                    SubOpt so;
+                    so.uri = up_resolve_url(final_url, uri);
+                    std::string lang = up_extract_attr(line, "LANGUAGE");
+                    std::string def = up_extract_attr(line, "DEFAULT");
+                    int sc = 1;
+                    if (lang.rfind("es", 0) == 0 || lang.rfind("ES", 0) == 0 || lang == "spa") sc += 20;
+                    if (def == "YES") sc += 10;
+                    so.score = sc;
+                    subs_opts.push_back(so);
                 }
             } else if (line.rfind("#EXT-X-STREAM-INF:", 0) == 0) {
                 cur_bw = strtoll(up_extract_attr(line, "BANDWIDTH").c_str(), NULL, 10);
+                cur_fps = strtod(up_extract_attr(line, "FRAME-RATE").c_str(), NULL);
                 cur_aud = up_extract_attr(line, "AUDIO");
                 std::string res = up_extract_attr(line, "RESOLUTION");
                 int rw = 0, rh = 0;
@@ -1479,8 +1637,11 @@ static int up_hls_proxy_prepare(UpHlsLocalProxy *p, const std::string &url, LONG
                 cur_score = (rh > 0 && rh <= 1080) ? (rw * rh) : (rh > 1080 ? (1920 * 1080 - rh) : 1);
                 expect_uri = 1;
             } else if (line[0] != '#' && expect_uri) {
-                if (cur_score > best_score || (cur_score == best_score && cur_bw > best_bw)) {
+                int better_fps = (cur_score == best_score && cur_fps > best_fps + 1.0);
+                int same_fps_bw = (cur_score == best_score && fabs(cur_fps - best_fps) <= 1.0 && cur_bw > best_bw);
+                if (cur_score > best_score || better_fps || same_fps_bw) {
                     best_score = cur_score;
+                    best_fps = cur_fps;
                     best_bw = cur_bw;
                     best_v_uri = up_resolve_url(final_url, line);
                     best_v_aud = cur_aud;
@@ -1489,6 +1650,17 @@ static int up_hls_proxy_prepare(UpHlsLocalProxy *p, const std::string &url, LONG
             }
         }
         if (best_v_uri.empty()) return 0;
+
+        if (!subs_opts.empty()) {
+            size_t bi = 0;
+            for (size_t si = 1; si < subs_opts.size(); si++) {
+                if (subs_opts[si].score > subs_opts[bi].score) bi = si;
+            }
+            UpVttJob *vj = new UpVttJob{ subs_opts[bi].uri, my_gen };
+            HANDLE vth = CreateThread(NULL, 0, up_vtt_loader_thread, vj, 0, NULL);
+            if (vth) CloseHandle(vth);
+            else delete vj;
+        }
 
         std::string vbody, vfinal;
         if (!up_http_get_text(best_v_uri, vbody, vfinal)) return 0;
@@ -1689,13 +1861,32 @@ static DWORD WINAPI up_playback_thread(LPVOID param) {
 
         auto select_streams = [](AVFormatContext *f, int *out_v, int *out_a) {
             int v_i = -1, best_v_score = -1;
+            double best_v_fps = -1.0;
+            int64_t best_v_br = -1;
             for (unsigned i = 0; i < f->nb_streams; i++) {
                 AVCodecParameters *cp = f->streams[i]->codecpar;
                 if (cp->codec_type != AVMEDIA_TYPE_VIDEO) continue;
                 if (!avcodec_find_decoder(cp->codec_id)) continue;
                 int w = cp->width, h = cp->height;
                 int score = (h > 0 && h <= 1080) ? (w * h) : (h > 1080 ? (1920 * 1080 - h) : 1);
-                if (score > best_v_score) { best_v_score = score; v_i = (int)i; }
+                double fps = 0.0;
+                AVRational fr = f->streams[i]->avg_frame_rate;
+                if (fr.num <= 0 || fr.den <= 0) fr = f->streams[i]->r_frame_rate;
+                if (fr.num > 0 && fr.den > 0) fps = (double)fr.num / (double)fr.den;
+                if (fps > 120.0) fps = 0.0;
+                int64_t br = cp->bit_rate;
+                if (br <= 0) {
+                    AVDictionaryEntry *e = av_dict_get(f->streams[i]->metadata, "variant_bitrate", NULL, 0);
+                    if (e && e->value) br = strtoll(e->value, NULL, 10);
+                }
+                int better_fps = (score == best_v_score && fps > best_v_fps + 1.0);
+                int same_fps_bw = (score == best_v_score && fabs(fps - best_v_fps) <= 1.0 && br > best_v_br);
+                if (score > best_v_score || better_fps || same_fps_bw) {
+                    best_v_score = score;
+                    best_v_fps = fps;
+                    best_v_br = br;
+                    v_i = (int)i;
+                }
             }
             if (v_i < 0) v_i = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
 
@@ -1750,7 +1941,8 @@ static DWORD WINAPI up_playback_thread(LPVOID param) {
                 v_ctx = avcodec_alloc_context3(vc);
                 if (v_ctx) {
                     avcodec_parameters_to_context(v_ctx, fmt->streams[v_idx]->codecpar);
-                    v_ctx->thread_count = 4;
+                    v_ctx->thread_count = 6;
+                    v_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
                     v_ctx->pkt_timebase = AVRational{ 1, AV_TIME_BASE };
                     if (avcodec_open2(v_ctx, vc, NULL) < 0) avcodec_free_context(&v_ctx);
                 }
@@ -1847,13 +2039,25 @@ static DWORD WINAPI up_playback_thread(LPVOID param) {
         g_up.position = (init_start > 0.0) ? init_start : 0.0;
         g_up.ready = 1;
         g_up.finished = 0;
-        g_up.hud_wake_until_ms = GetTickCount64() + 3000;
+        g_up.hud_wake_until_ms = GetTickCount64() + 1500;
         LeaveCriticalSection(&g_up.lock);
 
         audio_flush_buffer();
         video_on_url_started();
-        up_log("Listo (dur=%.1fs, v=%d, a=%d, hls=%d, slicer=%d, carga=%.2fs)",
-               dur_sec, v_idx, a_idx, is_hls_fmt, hls_proxy.active, up_qpc_sec() - t_open0);
+        int vw_log = 0, vh_log = 0;
+        double vfps_log = 0.0;
+        const char *vcodec_log = "none";
+        if (v_idx >= 0 && v_idx < (int)fmt->nb_streams) {
+            AVCodecParameters *vcp = fmt->streams[v_idx]->codecpar;
+            vw_log = vcp->width; vh_log = vcp->height;
+            AVRational fr = fmt->streams[v_idx]->avg_frame_rate;
+            if (fr.num <= 0 || fr.den <= 0) fr = fmt->streams[v_idx]->r_frame_rate;
+            if (fr.num > 0 && fr.den > 0) vfps_log = (double)fr.num / (double)fr.den;
+            const char *cn = avcodec_get_name(vcp->codec_id);
+            if (cn) vcodec_log = cn;
+        }
+        up_log("Listo (dur=%.1fs, v=%d [%dx%d@%.2ffps %s], a=%d, hls=%d, slicer=%d, carga=%.2fs)",
+               dur_sec, v_idx, vw_log, vh_log, vfps_log, vcodec_log, a_idx, is_hls_fmt, hls_proxy.active, up_qpc_sec() - t_open0);
 
         HANDLE h_a = a_ctx ? CreateThread(NULL, 0, up_audio_thread, &sess, 0, NULL) : NULL;
         HANDLE h_v = v_ctx ? CreateThread(NULL, 0, up_video_thread, &sess, 0, NULL) : NULL;
@@ -2212,7 +2416,7 @@ extern "C" void url_player_scrub(float pos_sec) {
     g_up.position = tgt;
     g_up.seek_hold_pos = tgt;
     g_up.seek_hold_until_ms = GetTickCount64() + 1800;
-    g_up.hud_wake_until_ms = GetTickCount64() + 2800;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1300;
     LeaveCriticalSection(&g_up.lock);
 }
 
@@ -2220,7 +2424,7 @@ extern "C" void url_player_set_rate(float rate) {
     if (!g_up.lock_ready || !g_up.active) return;
     EnterCriticalSection(&g_up.lock);
     g_up.paused = (rate <= 0.01f) ? 1 : 0;
-    g_up.hud_wake_until_ms = GetTickCount64() + 2800;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1300;
     LeaveCriticalSection(&g_up.lock);
     printf("[URL-VIDEO] Estado: %s\n", (rate <= 0.01f) ? "Pausado" : "Reproduciendo");
     fflush(stdout);
@@ -2232,7 +2436,7 @@ extern "C" void url_player_toggle_pause(void) {
     EnterCriticalSection(&g_up.lock);
     g_up.paused = !g_up.paused;
     now_p = g_up.paused;
-    g_up.hud_wake_until_ms = GetTickCount64() + 2800;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1300;
     LeaveCriticalSection(&g_up.lock);
     printf("[URL-VIDEO] Toggle pausa -> %s\n", now_p ? "Pausado" : "Reproduciendo");
     fflush(stdout);
@@ -2321,7 +2525,7 @@ extern "C" void url_player_get_playback_info(double *duration, double *position,
 extern "C" void url_player_hud_wake(void) {
     if (!g_up.lock_ready) return;
     EnterCriticalSection(&g_up.lock);
-    g_up.hud_wake_until_ms = GetTickCount64() + 2800;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1300;
     g_up.last_hud_sec = up_qpc_sec();
     LeaveCriticalSection(&g_up.lock);
 }
@@ -2349,50 +2553,49 @@ static void ios_hud_calc_layout(int iw, int ih, IosHudLayout *L) {
     if (s > 1.35f) s = 1.35f;
 
     L->w = w; L->h = h; L->s = s;
-    L->m = 26.0f * s;
+    L->m = 32.0f * s;
 
-    L->close_r  = 27.0f * s;
+    L->close_r  = 21.0f * s;
     L->close_cx = L->m + L->close_r;
     L->close_cy = L->m + L->close_r;
 
-    L->win_h = 54.0f * s;
-    L->win_w = 114.0f * s;
-    L->win_x = L->close_cx + L->close_r + 14.0f * s;
+    L->win_h = 42.0f * s;
+    L->win_w = 92.0f * s;
+    L->win_x = L->close_cx + L->close_r + 8.0f * s;
     L->win_y = L->m;
 
-    L->vol_h  = 54.0f * s;
-    L->vol_w  = 226.0f * s;
-    if (L->vol_w > w * 0.40f) L->vol_w = w * 0.40f;
+    L->vol_h  = 42.0f * s;
+    L->vol_w  = 200.0f * s;
+    if (L->vol_w > w * 0.36f) L->vol_w = w * 0.36f;
     L->vol_x  = w - L->m - L->vol_w;
     L->vol_y  = L->m;
     L->vol_cy = L->vol_y + L->vol_h * 0.5f;
-    L->vol_bx = L->vol_x + 22.0f * s;
-    L->vol_bw = L->vol_w - 78.0f * s;
+    L->vol_bx = L->vol_x + 4.0f * s;
+    L->vol_bw = L->vol_w - 48.0f * s;
     if (L->vol_bw < 40.0f * s) L->vol_bw = 40.0f * s;
-    L->mute_cx = L->vol_x + L->vol_w - 28.0f * s;
+    L->mute_cx = L->vol_x + L->vol_w - 20.0f * s;
     L->mute_cy = L->vol_cy;
-    L->mute_r  = 24.0f * s;
+    L->mute_r  = 21.0f * s;
 
     L->play_cx = w * 0.5f;
     L->play_cy = h * 0.5f;
     L->play_r  = 46.0f * s;
     L->skip_r  = 35.0f * s;
-    float gap  = 146.0f * s;
+    float gap  = 150.0f * s;
     if (gap > w * 0.28f) gap = w * 0.28f;
     L->rew_cx  = L->play_cx - gap;
     L->rew_cy  = L->play_cy;
     L->fwd_cx  = L->play_cx + gap;
     L->fwd_cy  = L->play_cy;
 
-    L->bot_h  = 54.0f * s;
+    L->bot_h  = 44.0f * s;
     L->bot_x  = L->m;
     L->bot_w  = w - 2.0f * L->m;
-    L->bot_y  = h - L->m - L->bot_h;
-    L->bar_cy = L->bot_y + L->bot_h * 0.5f;
-    float tpad = 78.0f * s;
-    L->bar_x  = L->bot_x + tpad;
-    L->bar_w  = L->bot_w - 2.0f * tpad;
+    L->bot_y  = h - L->m - L->bot_h + 6.0f * s;
+    L->bar_x  = L->bot_x;
+    L->bar_w  = L->bot_w;
     if (L->bar_w < 80.0f) L->bar_w = 80.0f;
+    L->bar_cy = L->bot_y + 14.0f * s;
 }
 
 static void ios_hud_round_rect(Gdiplus::GraphicsPath &path, float x, float y, float w, float h, float r) {
@@ -2439,7 +2642,7 @@ static int ios_hud_hit_internal(float ux, float uy, const IosHudLayout &L) {
     }
 
     if (ux >= L.bar_x - 10.0f && ux <= L.bar_x + L.bar_w + 10.0f &&
-        uy >= L.bot_y && uy <= L.bot_y + L.bot_h) {
+        uy >= L.bar_cy - 18.0f * L.s && uy <= L.bar_cy + 18.0f * L.s) {
         return URL_HUD_BAR;
     }
     return URL_HUD_NONE;
@@ -2453,6 +2656,27 @@ extern "C" void url_player_hud_set_viewport(int w, int h, int is_fullscreen, int
     g_up.hud_is_fs = is_fullscreen ? 1 : 0;
     g_up.hud_is_topmost = is_topmost ? 1 : 0;
     LeaveCriticalSection(&g_up.lock);
+}
+
+extern "C" void url_player_toggle_subtitles(void) {
+    if (!g_up.lock_ready) return;
+    EnterCriticalSection(&g_up.lock);
+    if (g_up.subs_gen != g_up.generation) {
+        g_up.subs.clear();
+        g_up.subs_gen = g_up.generation;
+        g_up.subs_enabled = 1;
+    }
+    g_up.subs_enabled = g_up.subs_enabled ? 0 : 1;
+    g_up.last_sub_idx = -2;
+    LeaveCriticalSection(&g_up.lock);
+}
+
+extern "C" int url_player_is_paused(void) {
+    if (!g_up.lock_ready || !g_up.active) return 0;
+    EnterCriticalSection(&g_up.lock);
+    int p = g_up.paused ? 1 : 0;
+    LeaveCriticalSection(&g_up.lock);
+    return p;
 }
 
 extern "C" int url_player_hud_hit_test(float ux, float uy) {
@@ -2484,7 +2708,24 @@ extern "C" int url_player_hud_needs_tick(void) {
     float prog_tgt = (g_up.duration > 0.5) ? (float)(p_pos / g_up.duration) : 0.0f;
     if (prog_tgt < 0.0f) prog_tgt = 0.0f;
     if (prog_tgt > 1.0f) prog_tgt = 1.0f;
-    if (g_up.hud_alpha > 0.005f || (g_up.paused && g_up.hud_mouse_inside) || g_up.hud_dragging || g_up.hud_vol_dragging ||
+    int sub_changed = 0;
+    if (g_up.subs_gen != g_up.generation) {
+        if (!g_up.subs.empty()) sub_changed = 1;
+        g_up.subs.clear();
+        g_up.subs_gen = g_up.generation;
+        g_up.subs_enabled = 1;
+        g_up.last_sub_idx = -1;
+    }
+    if (g_up.subs_enabled && !g_up.subs.empty()) {
+        int cur_si = -1;
+        for (size_t si = 0; si < g_up.subs.size(); si++) {
+            if (p_pos >= g_up.subs[si].start_s && p_pos <= g_up.subs[si].end_s) { cur_si = (int)si; break; }
+        }
+        if (cur_si != g_up.last_sub_idx) sub_changed = 1;
+    } else if (g_up.last_sub_idx >= 0) {
+        sub_changed = 1;
+    }
+    if (sub_changed || g_up.hud_alpha > 0.005f || (g_up.paused && g_up.hud_mouse_inside) || g_up.hud_dragging || g_up.hud_vol_dragging ||
         g_up.hud_hover != URL_HUD_NONE || now < g_up.hud_wake_until_ms ||
         fabsf(pp_tgt - g_up.hud_pp_val) > 0.003f || fabsf(g_up.hud_pp_vel) > 0.01f || g_up.hud_pp_flash > 0.008f ||
         fabsf(vol_exp_tgt - g_up.hud_vol_expand) > 0.003f || fabsf(prog_exp_tgt - g_up.hud_prog_expand) > 0.003f ||
@@ -2508,7 +2749,7 @@ extern "C" int url_player_hud_on_mouse_move(float ux, float uy) {
     ios_hud_calc_layout(vw, vh, &L);
 
     g_up.hud_mouse_inside = 1;
-    g_up.hud_wake_until_ms = GetTickCount64() + 2800;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1300;
 
     if (g_up.hud_dragging && g_up.duration > 0.5) {
         double frac = (double)(ux - L.bar_x) / (double)L.bar_w;
@@ -2574,7 +2815,7 @@ extern "C" int url_player_hud_on_mouse_down(float ux, float uy) {
     ios_hud_calc_layout(vw, vh, &L);
 
     g_up.hud_mouse_inside = 1;
-    g_up.hud_wake_until_ms = GetTickCount64() + 3000;
+    g_up.hud_wake_until_ms = GetTickCount64() + 1500;
     hit = ios_hud_hit_internal(ux, uy, L);
     g_up.hud_hover = hit;
     g_up.hud_pressed = hit;
@@ -2782,9 +3023,27 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
     vol_drag = g_up.hud_vol_dragging;
     is_fs = g_up.hud_is_fs;
     is_top = g_up.hud_is_topmost;
+    if (g_up.subs_gen != g_up.generation) {
+        g_up.subs.clear();
+        g_up.subs_gen = g_up.generation;
+        g_up.subs_enabled = 1;
+        g_up.last_sub_idx = -1;
+    }
+    std::wstring active_sub;
+    int active_si = -1;
+    if (g_up.subs_enabled && !g_up.subs.empty()) {
+        for (size_t si = 0; si < g_up.subs.size(); si++) {
+            if (pos >= g_up.subs[si].start_s && pos <= g_up.subs[si].end_s) {
+                active_si = (int)si;
+                active_sub = g_up.subs[si].text;
+                break;
+            }
+        }
+    }
+    g_up.last_sub_idx = active_si;
     LeaveCriticalSection(&g_up.lock);
 
-    if (a <= 0.005f) return 0.0f;
+    if (a <= 0.005f && active_sub.empty()) return 0.0f;
 
     memset(out_bgra, 0, (size_t)w * (size_t)h * 4);
     Gdiplus::Bitmap bmp(w, h, w * 4, PixelFormat32bppPARGB, out_bgra);
@@ -2803,141 +3062,142 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
     ios_hud_calc_layout(w, h, &L);
     float s = L.s;
 
-    auto draw_glass_pill = [&](float x, float y, float pw, float ph, float rad, int is_hov, int is_prs) {
-        Gdiplus::GraphicsPath sh;
-        ios_hud_round_rect(sh, x, y + 2.0f * s, pw, ph, rad);
-        Gdiplus::SolidBrush br_sh(Gdiplus::Color(A(42), 0, 0, 0));
-        g.FillPath(&br_sh, &sh);
-
-        Gdiplus::GraphicsPath gp;
-        ios_hud_round_rect(gp, x, y, pw, ph, rad);
-
-        int top_a = is_prs ? 140 : (is_hov ? 116 : 92);
-        int mid_a = is_prs ? 132 : (is_hov ? 106 : 82);
-        int bot_a = is_prs ? 156 : (is_hov ? 132 : 108);
-        Gdiplus::LinearGradientBrush br_fill(
-            Gdiplus::PointF(x, y - 1.0f),
-            Gdiplus::PointF(x, y + ph + 1.0f),
-            Gdiplus::Color(A(top_a), 86, 86, 94),
-            Gdiplus::Color(A(bot_a), 24, 24, 30)
-        );
-        br_fill.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-        Gdiplus::Color fill_cols[3] = {
-            Gdiplus::Color(A(top_a), 94, 94, 102),
-            Gdiplus::Color(A(mid_a), 42, 42, 48),
-            Gdiplus::Color(A(bot_a), 24, 24, 30)
-        };
-        Gdiplus::REAL fill_pos[3] = { 0.0f, 0.48f, 1.0f };
-        br_fill.SetInterpolationColors(fill_cols, fill_pos, 3);
-        g.FillPath(&br_fill, &gp);
-
-        Gdiplus::LinearGradientBrush br_rim(
-            Gdiplus::PointF(x, y - 1.0f),
-            Gdiplus::PointF(x, y + ph + 1.0f),
-            Gdiplus::Color(A(is_hov ? 205 : 168), 255, 255, 255),
-            Gdiplus::Color(A(is_hov ? 152 : 122), 255, 255, 255)
-        );
-        br_rim.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-        Gdiplus::Color rim_cols[3] = {
-            Gdiplus::Color(A(is_hov ? 205 : 168), 255, 255, 255),
-            Gdiplus::Color(A(is_hov ? 78 : 56), 255, 255, 255),
-            Gdiplus::Color(A(is_hov ? 156 : 122), 255, 255, 255)
-        };
-        Gdiplus::REAL rim_pos[3] = { 0.0f, 0.50f, 1.0f };
-        br_rim.SetInterpolationColors(rim_cols, rim_pos, 3);
-        Gdiplus::Pen pen_rim(&br_rim, 1.45f * s);
-        g.DrawPath(&pen_rim, &gp);
-    };
-
-    auto draw_glass_circle = [&](float cx, float cy, float r, int is_hov, int is_prs) {
-        draw_glass_pill(cx - r, cy - r, r * 2.0f, r * 2.0f, r, is_hov, is_prs);
-    };
-
-    Gdiplus::SolidBrush br_white(Gdiplus::Color(A(248), 255, 255, 255));
-    Gdiplus::SolidBrush br_muted(Gdiplus::Color(A(222), 245, 245, 248));
-
-    /* 1) ARRIBA IZQUIERDA: Circulo X */
-    draw_glass_circle(L.close_cx, L.close_cy, L.close_r, hover == URL_HUD_CLOSE, pressed == URL_HUD_CLOSE);
+    /* Degradados sutiles arriba y abajo para legibilidad (estilo flotante iOS / Apple TV+) */
     {
-        float xr = 9.0f * s;
-        Gdiplus::Pen px(Gdiplus::Color(A(245), 255, 255, 255), 2.5f * s);
+        float top_h = 132.0f * s;
+        if (top_h > (float)h * 0.35f) top_h = (float)h * 0.35f;
+        Gdiplus::LinearGradientBrush bg_top(
+            Gdiplus::PointF(0.0f, -1.0f),
+            Gdiplus::PointF(0.0f, top_h),
+            Gdiplus::Color(A(118), 0, 0, 0),
+            Gdiplus::Color(0, 0, 0, 0)
+        );
+        bg_top.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        g.FillRectangle(&bg_top, 0.0f, 0.0f, (float)w, top_h);
+
+        float bot_h = 148.0f * s;
+        if (bot_h > (float)h * 0.38f) bot_h = (float)h * 0.38f;
+        Gdiplus::LinearGradientBrush bg_bot(
+            Gdiplus::PointF(0.0f, (float)h - bot_h),
+            Gdiplus::PointF(0.0f, (float)h + 1.0f),
+            Gdiplus::Color(0, 0, 0, 0),
+            Gdiplus::Color(A(148), 0, 0, 0)
+        );
+        bg_bot.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        g.FillRectangle(&bg_bot, 0.0f, (float)h - bot_h, (float)w, bot_h);
+    }
+
+    const float sh_y = 1.6f * s;
+    Gdiplus::Color col_sh(A(92), 0, 0, 0);
+
+    auto draw_hover_circle = [&](float cx, float cy, float r, int is_hov, int is_prs) {
+        if (!is_hov && !is_prs) return;
+        Gdiplus::SolidBrush bh(Gdiplus::Color(A(is_prs ? 64 : 30), 255, 255, 255));
+        g.FillEllipse(&bh, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    };
+
+    /* 1) ARRIBA IZQUIERDA: X flotante */
+    draw_hover_circle(L.close_cx, L.close_cy, L.close_r, hover == URL_HUD_CLOSE, pressed == URL_HUD_CLOSE);
+    {
+        float xr = 8.8f * s;
+        int ia = (hover == URL_HUD_CLOSE || pressed == URL_HUD_CLOSE) ? 255 : 236;
+        Gdiplus::Pen px_sh(col_sh, 2.7f * s);
+        px_sh.SetStartCap(Gdiplus::LineCapRound);
+        px_sh.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&px_sh, L.close_cx - xr, L.close_cy - xr + sh_y, L.close_cx + xr, L.close_cy + xr + sh_y);
+        g.DrawLine(&px_sh, L.close_cx + xr, L.close_cy - xr + sh_y, L.close_cx - xr, L.close_cy + xr + sh_y);
+
+        Gdiplus::Pen px(Gdiplus::Color(A(ia), 255, 255, 255), 2.55f * s);
         px.SetStartCap(Gdiplus::LineCapRound);
         px.SetEndCap(Gdiplus::LineCapRound);
         g.DrawLine(&px, L.close_cx - xr, L.close_cy - xr, L.close_cx + xr, L.close_cy + xr);
         g.DrawLine(&px, L.close_cx + xr, L.close_cy - xr, L.close_cx - xr, L.close_cy + xr);
     }
 
-    /* 2) ARRIBA IZQUIERDA: Capsula ventana (Siempre visible | Pantalla completa) */
-    draw_glass_pill(L.win_x, L.win_y, L.win_w, L.win_h, L.win_h * 0.5f,
-                    hover == URL_HUD_TOPMOST || hover == URL_HUD_FULLSCREEN,
-                    pressed == URL_HUD_TOPMOST || pressed == URL_HUD_FULLSCREEN);
-    if (hover == URL_HUD_TOPMOST || pressed == URL_HUD_TOPMOST) {
-        Gdiplus::GraphicsPath hp;
-        ios_hud_round_rect(hp, L.win_x + 4.0f * s, L.win_y + 4.0f * s, L.win_w * 0.5f - 6.0f * s, L.win_h - 8.0f * s, (L.win_h - 8.0f * s) * 0.5f);
-        Gdiplus::SolidBrush bh(Gdiplus::Color(A(pressed == URL_HUD_TOPMOST ? 68 : 38), 255, 255, 255));
-        g.FillPath(&bh, &hp);
-    }
-    if (hover == URL_HUD_FULLSCREEN || pressed == URL_HUD_FULLSCREEN) {
-        Gdiplus::GraphicsPath hp;
-        ios_hud_round_rect(hp, L.win_x + L.win_w * 0.5f + 2.0f * s, L.win_y + 4.0f * s, L.win_w * 0.5f - 6.0f * s, L.win_h - 8.0f * s, (L.win_h - 8.0f * s) * 0.5f);
-        Gdiplus::SolidBrush bh(Gdiplus::Color(A(pressed == URL_HUD_FULLSCREEN ? 68 : 38), 255, 255, 255));
-        g.FillPath(&bh, &hp);
-    }
+    /* 2) ARRIBA IZQUIERDA: Siempre visible (PiP) y Pantalla completa flotantes */
     {
-        float icx = L.win_x + L.win_w * 0.27f;
+        float icx = L.win_x + L.win_w * 0.25f;
         float icy = L.win_y + L.win_h * 0.5f;
+        draw_hover_circle(icx, icy, 20.0f * s, hover == URL_HUD_TOPMOST, pressed == URL_HUD_TOPMOST);
+
         float rw = 22.0f * s, rh = 16.0f * s;
-        Gdiplus::GraphicsPath outer;
+        int ia = (is_top || hover == URL_HUD_TOPMOST || pressed == URL_HUD_TOPMOST) ? 255 : 215;
+
+        Gdiplus::GraphicsPath outer_sh, outer;
+        ios_hud_round_rect(outer_sh, icx - rw * 0.5f, icy - rh * 0.5f + sh_y, rw, rh, 3.0f * s);
+        Gdiplus::Pen po_sh(col_sh, 2.0f * s);
+        g.DrawPath(&po_sh, &outer_sh);
+
         ios_hud_round_rect(outer, icx - rw * 0.5f, icy - rh * 0.5f, rw, rh, 3.0f * s);
-        Gdiplus::Pen po(Gdiplus::Color(A(is_top ? 255 : 220), 255, 255, 255), 1.9f * s);
+        Gdiplus::Pen po(Gdiplus::Color(A(ia), 255, 255, 255), 1.9f * s);
         g.DrawPath(&po, &outer);
 
         Gdiplus::GraphicsPath inner;
-        ios_hud_round_rect(inner, icx - 1.0f * s, icy - 0.5f * s, 12.5f * s, 9.5f * s, 2.2f * s);
-        Gdiplus::SolidBrush bi(Gdiplus::Color(A(is_top ? 255 : 230), 255, 255, 255));
+        ios_hud_round_rect(inner, icx - 1.0f * s, icy - 0.5f * s, 12.2f * s, 9.2f * s, 2.2f * s);
+        Gdiplus::SolidBrush bi(Gdiplus::Color(A(ia), 255, 255, 255));
         g.FillPath(&bi, &inner);
-    }
-    {
-        float icx = L.win_x + L.win_w * 0.73f;
-        float icy = L.win_y + L.win_h * 0.5f;
-        float r = 9.0f * s, arm = 5.5f * s;
-        Gdiplus::Pen pf(Gdiplus::Color(A(245), 255, 255, 255), 2.1f * s);
-        pf.SetStartCap(Gdiplus::LineCapRound);
-        pf.SetEndCap(Gdiplus::LineCapRound);
-        if (!is_fs) {
-            g.DrawLine(&pf, icx - r, icy - r, icx - r + arm, icy - r);
-            g.DrawLine(&pf, icx - r, icy - r, icx - r, icy - r + arm);
-            g.DrawLine(&pf, icx + r, icy - r, icx + r - arm, icy - r);
-            g.DrawLine(&pf, icx + r, icy - r, icx + r, icy - r + arm);
-            g.DrawLine(&pf, icx - r, icy + r, icx - r + arm, icy + r);
-            g.DrawLine(&pf, icx - r, icy + r, icx - r, icy + r - arm);
-            g.DrawLine(&pf, icx + r, icy + r, icx + r - arm, icy + r);
-            g.DrawLine(&pf, icx + r, icy + r, icx + r, icy + r - arm);
-        } else {
-            float m2 = 3.2f * s;
-            g.DrawLine(&pf, icx - m2, icy - m2, icx - m2 - arm, icy - m2);
-            g.DrawLine(&pf, icx - m2, icy - m2, icx - m2, icy - m2 - arm);
-            g.DrawLine(&pf, icx + m2, icy - m2, icx + m2 + arm, icy - m2);
-            g.DrawLine(&pf, icx + m2, icy - m2, icx + m2, icy - m2 - arm);
-            g.DrawLine(&pf, icx - m2, icy + m2, icx - m2 - arm, icy + m2);
-            g.DrawLine(&pf, icx - m2, icy + m2, icx - m2, icy + m2 + arm);
-            g.DrawLine(&pf, icx + m2, icy + m2, icx + m2 + arm, icy + m2);
-            g.DrawLine(&pf, icx + m2, icy + m2, icx + m2, icy + m2 + arm);
+
+        if (is_top) {
+            Gdiplus::SolidBrush bdot(Gdiplus::Color(A(235), 255, 255, 255));
+            float dr = 2.2f * s;
+            g.FillEllipse(&bdot, icx - dr, icy + rh * 0.5f + 4.5f * s - dr, dr * 2.0f, dr * 2.0f);
         }
     }
+    {
+        float icx = L.win_x + L.win_w * 0.75f;
+        float icy = L.win_y + L.win_h * 0.5f;
+        draw_hover_circle(icx, icy, 20.0f * s, hover == URL_HUD_FULLSCREEN, pressed == URL_HUD_FULLSCREEN);
 
-    /* 3) ARRIBA DERECHA: Capsula de volumen + parlante (animacion suave estilo Musica) */
-    draw_glass_pill(L.vol_x, L.vol_y, L.vol_w, L.vol_h, L.vol_h * 0.5f,
-                    hover == URL_HUD_VOL_BAR || hover == URL_HUD_MUTE || vol_drag,
-                    pressed == URL_HUD_VOL_BAR || pressed == URL_HUD_MUTE || vol_drag);
+        float r = 8.6f * s, arm = 5.4f * s;
+        int ia = (hover == URL_HUD_FULLSCREEN || pressed == URL_HUD_FULLSCREEN) ? 255 : 232;
+        auto draw_fs_corners = [&](Gdiplus::Pen &pen, float dy) {
+            if (!is_fs) {
+                g.DrawLine(&pen, icx - r, icy - r + dy, icx - r + arm, icy - r + dy);
+                g.DrawLine(&pen, icx - r, icy - r + dy, icx - r, icy - r + arm + dy);
+                g.DrawLine(&pen, icx + r, icy - r + dy, icx + r - arm, icy - r + dy);
+                g.DrawLine(&pen, icx + r, icy - r + dy, icx + r, icy - r + arm + dy);
+                g.DrawLine(&pen, icx - r, icy + r + dy, icx - r + arm, icy + r + dy);
+                g.DrawLine(&pen, icx - r, icy + r + dy, icx - r, icy + r - arm + dy);
+                g.DrawLine(&pen, icx + r, icy + r + dy, icx + r - arm, icy + r + dy);
+                g.DrawLine(&pen, icx + r, icy + r + dy, icx + r, icy + r - arm + dy);
+            } else {
+                float m2 = 3.0f * s;
+                g.DrawLine(&pen, icx - m2, icy - m2 + dy, icx - m2 - arm, icy - m2 + dy);
+                g.DrawLine(&pen, icx - m2, icy - m2 + dy, icx - m2, icy - m2 - arm + dy);
+                g.DrawLine(&pen, icx + m2, icy - m2 + dy, icx + m2 + arm, icy - m2 + dy);
+                g.DrawLine(&pen, icx + m2, icy - m2 + dy, icx + m2, icy - m2 - arm + dy);
+                g.DrawLine(&pen, icx - m2, icy + m2 + dy, icx - m2 - arm, icy + m2 + dy);
+                g.DrawLine(&pen, icx - m2, icy + m2 + dy, icx - m2, icy + m2 + arm + dy);
+                g.DrawLine(&pen, icx + m2, icy + m2 + dy, icx + m2 + arm, icy + m2 + dy);
+                g.DrawLine(&pen, icx + m2, icy + m2 + dy, icx + m2, icy + m2 + arm + dy);
+            }
+        };
+        Gdiplus::Pen pf_sh(col_sh, 2.3f * s);
+        pf_sh.SetStartCap(Gdiplus::LineCapRound);
+        pf_sh.SetEndCap(Gdiplus::LineCapRound);
+        draw_fs_corners(pf_sh, sh_y);
+
+        Gdiplus::Pen pf(Gdiplus::Color(A(ia), 255, 255, 255), 2.15f * s);
+        pf.SetStartCap(Gdiplus::LineCapRound);
+        pf.SetEndCap(Gdiplus::LineCapRound);
+        draw_fs_corners(pf, 0.0f);
+    }
+
+    /* 3) ARRIBA DERECHA: Barra de volumen + parlante flotantes (sin capsula ni borde) */
+    draw_hover_circle(L.mute_cx, L.mute_cy, L.mute_r, hover == URL_HUD_MUTE, pressed == URL_HUD_MUTE);
     {
         float vol = (vol_vis < 0.0f) ? 0.0f : (vol_vis > 1.0f ? 1.0f : vol_vis);
-        float vh_bar = (7.2f + (12.8f - 7.2f) * vol_exp) * s;
+        float vh_bar = (6.0f + (10.5f - 6.0f) * vol_exp) * s;
         float vy_bar = L.vol_cy - vh_bar * 0.5f;
+
+        Gdiplus::GraphicsPath trk_sh;
+        ios_hud_round_rect(trk_sh, L.vol_bx, vy_bar + 1.2f * s, L.vol_bw, vh_bar, vh_bar * 0.5f);
+        Gdiplus::SolidBrush br_tsh(Gdiplus::Color(A(62), 0, 0, 0));
+        g.FillPath(&br_tsh, &trk_sh);
 
         Gdiplus::GraphicsPath trk;
         ios_hud_round_rect(trk, L.vol_bx, vy_bar, L.vol_bw, vh_bar, vh_bar * 0.5f);
-        Gdiplus::SolidBrush br_trk(Gdiplus::Color(A((int)lround(60.0f + 22.0f * vol_exp)), 255, 255, 255));
+        Gdiplus::SolidBrush br_trk(Gdiplus::Color(A((int)lround(74.0f + 24.0f * vol_exp)), 255, 255, 255));
         g.FillPath(&br_trk, &trk);
 
         float fw = L.vol_bw * vol;
@@ -2945,14 +3205,25 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
             if (fw < vh_bar) fw = vh_bar;
             Gdiplus::GraphicsPath fl;
             ios_hud_round_rect(fl, L.vol_bx, vy_bar, fw, vh_bar, vh_bar * 0.5f);
-            Gdiplus::SolidBrush br_vf(Gdiplus::Color(A((int)lround(212.0f + 40.0f * vol_exp)), 255, 255, 255));
+            Gdiplus::SolidBrush br_vf(Gdiplus::Color(A((int)lround(234.0f + 21.0f * vol_exp)), 255, 255, 255));
             g.FillPath(&br_vf, &fl);
         }
 
-        int spk_a = (int)lround(196.0f + 54.0f * vol_exp);
-        Gdiplus::SolidBrush br_spk(Gdiplus::Color(A(spk_a), 255, 255, 255));
-        float sx = L.mute_cx - 4.0f * s;
+        int spk_a = (int)lround(220.0f + 35.0f * vol_exp);
+        float sx = L.mute_cx - 3.5f * s;
         float sy = L.mute_cy;
+        Gdiplus::PointF spk_sh[6] = {
+            Gdiplus::PointF(sx - 9.0f * s, sy - 4.0f * s + sh_y),
+            Gdiplus::PointF(sx - 4.5f * s, sy - 4.0f * s + sh_y),
+            Gdiplus::PointF(sx + 1.5f * s, sy - 9.0f * s + sh_y),
+            Gdiplus::PointF(sx + 1.5f * s, sy + 9.0f * s + sh_y),
+            Gdiplus::PointF(sx - 4.5f * s, sy + 4.0f * s + sh_y),
+            Gdiplus::PointF(sx - 9.0f * s, sy + 4.0f * s + sh_y)
+        };
+        Gdiplus::SolidBrush br_spk_sh(col_sh);
+        g.FillPolygon(&br_spk_sh, spk_sh, 6);
+
+        Gdiplus::SolidBrush br_spk(Gdiplus::Color(A(spk_a), 255, 255, 255));
         Gdiplus::PointF spk[6] = {
             Gdiplus::PointF(sx - 9.0f * s, sy - 4.0f * s),
             Gdiplus::PointF(sx - 4.5f * s, sy - 4.0f * s),
@@ -2984,55 +3255,65 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
         }
     }
 
-    /* 4) CENTRO: Flechas circulares iOS con el 10 adentro + Play/Pause */
+    /* 4) CENTRO: Flechas circulares iOS 10s + Play/Pause flotantes sin borde */
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font f_num(&ff, 15.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_time(&ff, 17.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font f_num(&ff, 15.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font f_time(&ff, 14.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
     Gdiplus::StringFormat sf_c, sf_l, sf_r;
     sf_c.SetAlignment(Gdiplus::StringAlignmentCenter);
     sf_c.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     sf_l.SetAlignment(Gdiplus::StringAlignmentNear);
-    sf_l.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sf_l.SetLineAlignment(Gdiplus::StringAlignmentNear);
     sf_r.SetAlignment(Gdiplus::StringAlignmentFar);
-    sf_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sf_r.SetLineAlignment(Gdiplus::StringAlignmentNear);
 
     auto draw_ios_skip10 = [&](float cx, float cy, float r_btn, int forward, int is_hov, int is_prs) {
-        draw_glass_circle(cx, cy, r_btn, is_hov, is_prs);
-        BYTE col_a = (dur > 0.5) ? A(250) : A(115);
-        Gdiplus::Color col(col_a, 255, 255, 255);
-        float ar = 17.5f * s;
+        draw_hover_circle(cx, cy, r_btn, is_hov, is_prs);
+        int base_a = (dur > 0.5) ? ((is_hov || is_prs) ? 255 : 238) : 115;
+        Gdiplus::Color col(A(base_a), 255, 255, 255);
+        float ar = 18.5f * s;
         float ay = cy + 1.5f * s;
+        float tip_y = ay - ar;
 
-        Gdiplus::Pen pen_arc(col, 2.75f * s);
+        /* Sombra sutil */
+        Gdiplus::Pen pen_sh(col_sh, 3.0f * s);
+        pen_sh.SetStartCap(Gdiplus::LineCapRound);
+        pen_sh.SetEndCap(Gdiplus::LineCapRound);
+        Gdiplus::GraphicsPath arc_sh;
+        if (forward) arc_sh.AddArc(cx - ar, ay - ar + sh_y, ar * 2.0f, ar * 2.0f, -90.0f, -295.0f);
+        else         arc_sh.AddArc(cx - ar, ay - ar + sh_y, ar * 2.0f, ar * 2.0f, -90.0f, 295.0f);
+        g.DrawPath(&pen_sh, &arc_sh);
+
+        Gdiplus::Pen pen_arc(col, 2.85f * s);
         pen_arc.SetStartCap(Gdiplus::LineCapRound);
         pen_arc.SetEndCap(Gdiplus::LineCapRound);
         Gdiplus::GraphicsPath arc_p;
-        if (forward) {
-            arc_p.AddArc(cx - ar, ay - ar, ar * 2.0f, ar * 2.0f, -90.0f, -295.0f);
-        } else {
-            arc_p.AddArc(cx - ar, ay - ar, ar * 2.0f, ar * 2.0f, -90.0f, 295.0f);
-        }
+        if (forward) arc_p.AddArc(cx - ar, ay - ar, ar * 2.0f, ar * 2.0f, -90.0f, -295.0f);
+        else         arc_p.AddArc(cx - ar, ay - ar, ar * 2.0f, ar * 2.0f, -90.0f, 295.0f);
         g.DrawPath(&pen_arc, &arc_p);
 
         Gdiplus::SolidBrush br_arr(col);
-        float tip_y = ay - ar;
         if (forward) {
             Gdiplus::PointF tip[3] = {
-                Gdiplus::PointF(cx + 6.5f * s, tip_y),
-                Gdiplus::PointF(cx - 2.2f * s, tip_y - 5.2f * s),
-                Gdiplus::PointF(cx - 2.2f * s, tip_y + 5.2f * s)
+                Gdiplus::PointF(cx + 6.8f * s, tip_y),
+                Gdiplus::PointF(cx - 2.2f * s, tip_y - 5.4f * s),
+                Gdiplus::PointF(cx - 2.2f * s, tip_y + 5.4f * s)
             };
             g.FillPolygon(&br_arr, tip, 3);
         } else {
             Gdiplus::PointF tip[3] = {
-                Gdiplus::PointF(cx - 6.5f * s, tip_y),
-                Gdiplus::PointF(cx + 2.2f * s, tip_y - 5.2f * s),
-                Gdiplus::PointF(cx + 2.2f * s, tip_y + 5.2f * s)
+                Gdiplus::PointF(cx - 6.8f * s, tip_y),
+                Gdiplus::PointF(cx + 2.2f * s, tip_y - 5.4f * s),
+                Gdiplus::PointF(cx + 2.2f * s, tip_y + 5.4f * s)
             };
             g.FillPolygon(&br_arr, tip, 3);
         }
 
+        Gdiplus::SolidBrush br_num_sh(col_sh);
+        g.DrawString(L"10", -1, &f_num,
+                     Gdiplus::RectF(cx - ar, ay - ar + 0.5f * s + sh_y, ar * 2.0f, ar * 2.0f),
+                     &sf_c, &br_num_sh);
         Gdiplus::SolidBrush br_num(col);
         g.DrawString(L"10", -1, &f_num,
                      Gdiplus::RectF(cx - ar, ay - ar + 0.5f * s, ar * 2.0f, ar * 2.0f),
@@ -3042,11 +3323,11 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
     draw_ios_skip10(L.rew_cx, L.rew_cy, L.skip_r, 0, hover == URL_HUD_REW10, pressed == URL_HUD_REW10);
     draw_ios_skip10(L.fwd_cx, L.fwd_cy, L.skip_r, 1, hover == URL_HUD_FWD10, pressed == URL_HUD_FWD10);
 
-    draw_glass_circle(L.play_cx, L.play_cy, L.play_r, hover == URL_HUD_PLAYPAUSE, pressed == URL_HUD_PLAYPAUSE);
+    draw_hover_circle(L.play_cx, L.play_cy, L.play_r, hover == URL_HUD_PLAYPAUSE, pressed == URL_HUD_PLAYPAUSE);
     if (pp_flash > 0.01f) {
         float fl_e = pp_flash * pp_flash;
-        float fr = L.play_r * (0.94f + 0.06f * (1.0f - pp_flash));
-        Gdiplus::SolidBrush br_fl(Gdiplus::Color(A((int)lround(115.0f * fl_e)), 255, 255, 255));
+        float fr = L.play_r * (0.90f + 0.14f * (1.0f - pp_flash));
+        Gdiplus::SolidBrush br_fl(Gdiplus::Color(A((int)lround(72.0f * fl_e)), 255, 255, 255));
         g.FillEllipse(&br_fl, L.play_cx - fr, L.play_cy - fr, fr * 2.0f, fr * 2.0f);
     }
     /* Capa 1: Icono Play (escala + opacidad con resorte iOS) */
@@ -3057,11 +3338,18 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
             Gdiplus::GraphicsState gs = g.Save();
             g.TranslateTransform(L.play_cx, L.play_cy);
             g.ScaleTransform(sc_play, sc_play);
-            Gdiplus::SolidBrush bp(Gdiplus::Color(A((int)lround(248.0f * op_play)), 255, 255, 255));
+            Gdiplus::SolidBrush bp_sh(Gdiplus::Color(A((int)lround(96.0f * op_play)), 0, 0, 0));
+            Gdiplus::PointF tri_sh[3] = {
+                Gdiplus::PointF(-13.5f * s, -22.0f * s + sh_y),
+                Gdiplus::PointF( 24.0f * s,   0.0f + sh_y),
+                Gdiplus::PointF(-13.5f * s,  22.0f * s + sh_y)
+            };
+            g.FillPolygon(&bp_sh, tri_sh, 3);
+            Gdiplus::SolidBrush bp(Gdiplus::Color(A((int)lround(252.0f * op_play)), 255, 255, 255));
             Gdiplus::PointF tri[3] = {
-                Gdiplus::PointF(-12.0f * s, -19.0f * s),
-                Gdiplus::PointF( 21.0f * s,   0.0f),
-                Gdiplus::PointF(-12.0f * s,  19.0f * s)
+                Gdiplus::PointF(-13.5f * s, -22.0f * s),
+                Gdiplus::PointF( 24.0f * s,   0.0f),
+                Gdiplus::PointF(-13.5f * s,  22.0f * s)
             };
             g.FillPolygon(&bp, tri, 3);
             g.Restore(gs);
@@ -3075,20 +3363,48 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
             Gdiplus::GraphicsState gs = g.Save();
             g.TranslateTransform(L.play_cx, L.play_cy);
             g.ScaleTransform(sc_pause, sc_pause);
-            Gdiplus::SolidBrush bp(Gdiplus::Color(A((int)lround(248.0f * op_pause)), 255, 255, 255));
+            Gdiplus::SolidBrush bp_sh(Gdiplus::Color(A((int)lround(96.0f * op_pause)), 0, 0, 0));
+            Gdiplus::GraphicsPath p1s, p2s;
+            ios_hud_round_rect(p1s, -17.0f * s, -21.0f * s + sh_y, 12.0f * s, 42.0f * s, 4.0f * s);
+            ios_hud_round_rect(p2s,   5.0f * s, -21.0f * s + sh_y, 12.0f * s, 42.0f * s, 4.0f * s);
+            g.FillPath(&bp_sh, &p1s);
+            g.FillPath(&bp_sh, &p2s);
+
+            Gdiplus::SolidBrush bp(Gdiplus::Color(A((int)lround(252.0f * op_pause)), 255, 255, 255));
             Gdiplus::GraphicsPath p1, p2;
-            ios_hud_round_rect(p1, -15.0f * s, -18.0f * s, 10.5f * s, 36.0f * s, 3.8f * s);
-            ios_hud_round_rect(p2,   4.5f * s, -18.0f * s, 10.5f * s, 36.0f * s, 3.8f * s);
+            ios_hud_round_rect(p1, -17.0f * s, -21.0f * s, 12.0f * s, 42.0f * s, 4.0f * s);
+            ios_hud_round_rect(p2,   5.0f * s, -21.0f * s, 12.0f * s, 42.0f * s, 4.0f * s);
             g.FillPath(&bp, &p1);
             g.FillPath(&bp, &p2);
             g.Restore(gs);
         }
     }
 
-    /* 5) ABAJO: Capsula de progreso con transcurrido y restante (-MM:SS) y animacion suave estilo Musica */
-    draw_glass_pill(L.bot_x, L.bot_y, L.bot_w, L.bot_h, L.bot_h * 0.5f,
-                    hover == URL_HUD_BAR || dragging, dragging);
+    /* 5) ABAJO: Barra de progreso flotante a todo lo ancho + tiempos debajo (sin capsula ni titulo) */
     {
+        float bh = (6.0f + (11.5f - 6.0f) * prog_exp) * s;
+        float by = L.bar_cy - bh * 0.5f;
+
+        Gdiplus::GraphicsPath bsh;
+        ios_hud_round_rect(bsh, L.bar_x, by + 1.3f * s, L.bar_w, bh, bh * 0.5f);
+        Gdiplus::SolidBrush br_bsh(Gdiplus::Color(A(72), 0, 0, 0));
+        g.FillPath(&br_bsh, &bsh);
+
+        Gdiplus::GraphicsPath btrk;
+        ios_hud_round_rect(btrk, L.bar_x, by, L.bar_w, bh, bh * 0.5f);
+        Gdiplus::SolidBrush br_btrk(Gdiplus::Color(A((int)lround(74.0f + 28.0f * prog_exp)), 255, 255, 255));
+        g.FillPath(&br_btrk, &btrk);
+
+        float pf_val = (prog_vis < 0.0f) ? 0.0f : (prog_vis > 1.0f ? 1.0f : prog_vis);
+        float pfw = L.bar_w * pf_val;
+        if (pfw > 0.8f) {
+            if (pfw < bh) pfw = bh;
+            Gdiplus::GraphicsPath bfl;
+            ios_hud_round_rect(bfl, L.bar_x, by, pfw, bh, bh * 0.5f);
+            Gdiplus::SolidBrush br_bfl(Gdiplus::Color(A((int)lround(236.0f + 19.0f * prog_exp)), 255, 255, 255));
+            g.FillPath(&br_bfl, &bfl);
+        }
+
         wchar_t t_left[32], t_right[32];
         ios_hud_fmt_time(pos, 0, t_left, 32);
         if (dur > 0.5) {
@@ -3099,33 +3415,58 @@ extern "C" float url_player_hud_render_bgra(uint8_t *out_bgra, int w, int h) {
             wcscpy(t_right, L"--:--");
         }
 
-        Gdiplus::SolidBrush br_time(Gdiplus::Color(A((int)lround(202.0f + 46.0f * prog_exp)), 245, 245, 248));
+        float ty = L.bar_cy + 10.5f * s;
+        float th = 22.0f * s;
+        Gdiplus::SolidBrush br_tsh(col_sh);
+        Gdiplus::SolidBrush br_time(Gdiplus::Color(A((int)lround(192.0f + 58.0f * prog_exp)), 245, 245, 248));
+
         g.DrawString(t_left, -1, &f_time,
-                     Gdiplus::RectF(L.bot_x + 18.0f * s, L.bot_y, 64.0f * s, L.bot_h),
+                     Gdiplus::RectF(L.bar_x, ty + 1.1f * s, 96.0f * s, th),
+                     &sf_l, &br_tsh);
+        g.DrawString(t_left, -1, &f_time,
+                     Gdiplus::RectF(L.bar_x, ty, 96.0f * s, th),
                      &sf_l, &br_time);
+
         g.DrawString(t_right, -1, &f_time,
-                     Gdiplus::RectF(L.bot_x + L.bot_w - 86.0f * s, L.bot_y, 68.0f * s, L.bot_h),
+                     Gdiplus::RectF(L.bar_x + L.bar_w - 96.0f * s, ty + 1.1f * s, 96.0f * s, th),
+                     &sf_r, &br_tsh);
+        g.DrawString(t_right, -1, &f_time,
+                     Gdiplus::RectF(L.bar_x + L.bar_w - 96.0f * s, ty, 96.0f * s, th),
                      &sf_r, &br_time);
-
-        float bh = (7.5f + (13.2f - 7.5f) * prog_exp) * s;
-        float by = L.bar_cy - bh * 0.5f;
-        Gdiplus::GraphicsPath btrk;
-        ios_hud_round_rect(btrk, L.bar_x, by, L.bar_w, bh, bh * 0.5f);
-        Gdiplus::SolidBrush br_btrk(Gdiplus::Color(A((int)lround(60.0f + 22.0f * prog_exp)), 255, 255, 255));
-        g.FillPath(&br_btrk, &btrk);
-
-        float frac = (prog_vis < 0.0f) ? 0.0f : (prog_vis > 1.0f ? 1.0f : prog_vis);
-        float fw = L.bar_w * frac;
-        if (fw > 0.8f) {
-            if (fw < bh) fw = bh;
-            Gdiplus::GraphicsPath bfl;
-            ios_hud_round_rect(bfl, L.bar_x, by, fw, bh, bh * 0.5f);
-            Gdiplus::SolidBrush br_pf(Gdiplus::Color(A((int)lround(212.0f + 40.0f * prog_exp)), 255, 255, 255));
-            g.FillPath(&br_pf, &bfl);
-        }
     }
 
-    return a;
+    /* 6) SUBTITULOS WebVTT (se dibujan incluso con el HUD oculto; tecla S para alternar) */
+    if (!active_sub.empty()) {
+        Gdiplus::Font f_sub(&ff, 26.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat sf_sub;
+        sf_sub.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf_sub.SetLineAlignment(Gdiplus::StringAlignmentFar);
+        float max_w = (float)w * 0.84f;
+        Gdiplus::RectF layout_rc(((float)w - max_w) * 0.5f, 0.0f, max_w, (float)h * 0.5f);
+        Gdiplus::RectF box;
+        g.MeasureString(active_sub.c_str(), -1, &f_sub, layout_rc, &sf_sub, &box);
+        float pad_x = 16.0f * s, pad_y = 8.0f * s;
+        float bw = box.Width + pad_x * 2.0f;
+        float bh = box.Height + pad_y * 2.0f;
+        float bx = ((float)w - bw) * 0.5f;
+        float base_bottom = (a > 0.05f) ? (L.bar_cy - 22.0f * s) : ((float)h - 32.0f * s);
+        float by = base_bottom - bh;
+        if (by < 16.0f * s) by = 16.0f * s;
+
+        Gdiplus::GraphicsPath sp;
+        ios_hud_round_rect(sp, bx, by, bw, bh, 9.0f * s);
+        Gdiplus::SolidBrush br_sbg(Gdiplus::Color(176, 8, 8, 12));
+        g.FillPath(&br_sbg, &sp);
+
+        Gdiplus::RectF trc(bx + pad_x, by + pad_y, box.Width + 2.0f, box.Height + 2.0f);
+        Gdiplus::SolidBrush br_ssh(Gdiplus::Color(180, 0, 0, 0));
+        Gdiplus::SolidBrush br_stx(Gdiplus::Color(250, 255, 255, 255));
+        g.DrawString(active_sub.c_str(), -1, &f_sub,
+                     Gdiplus::RectF(trc.X, trc.Y + 1.5f * s, trc.Width, trc.Height), &sf_sub, &br_ssh);
+        g.DrawString(active_sub.c_str(), -1, &f_sub, trc, &sf_sub, &br_stx);
+    }
+
+    return (a > 0.005f) ? a : (!active_sub.empty() ? 0.015f : 0.0f);
 }
 extern "C" void url_player_destroy(void) {
     up_stop_thread_only();

@@ -20,6 +20,7 @@ add_executable(AirPlayStage2 WIN32
     src/main.cpp
     src/config.cpp
     src/dacp_client.cpp
+    src/smtc_bridge.cpp
     src/url_player.cpp
     src/lyrics_client.cpp
     src/music_ui.cpp
@@ -90,6 +91,7 @@ target_link_libraries(AirPlayStage2 PRIVATE
     dxgi
     d3dcompiler
     dwmapi
+    dcomp
     gdiplus
     winhttp
     shell32

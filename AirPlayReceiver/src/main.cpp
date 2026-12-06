@@ -187,6 +187,16 @@ static void on_audio_coverart(void *cls, const void *buffer, int buflen) {
 static void on_audio_progress_ptr(void *cls, uint32_t *start, uint32_t *curr, uint32_t *end) {
     (void)cls;
     if (start && curr && end) {
+        static uint32_t s_last_s = 0, s_last_e = 0;
+        if (*start != s_last_s || *end != s_last_e) {
+            s_last_s = *start;
+            s_last_e = *end;
+            uint32_t span = *end - *start;
+            uint32_t rel = *curr - *start;
+            diag_log("MUSICA", "Progreso recibido: %.1fs / %.1fs",
+                     (span > 0 && rel <= span + 220500u) ? ((double)rel / 44100.0) : 0.0,
+                     (double)span / 44100.0);
+        }
         video_on_music_progress(*start, *curr, *end);
     }
 }
@@ -266,6 +276,7 @@ template <typename... Args>
 static void on_conn_teardown_log(void *cls, Args...) {
     (void)cls;
     diag_log("CB", "UxPlay invoco conn_teardown()");
+    audio_flush_buffer();
 }
 
 template <typename... Args>
@@ -527,10 +538,15 @@ static void on_video_reset_v173(void *cls, reset_type_t reset_type) {
     video_flush_decoder();
 }
 
+static int on_video_set_codec(void *cls, video_codec_t codec) {
+    (void)cls;
+    return video_set_codec_mode(codec == VIDEO_CODEC_H265 ? 1 : 0);
+}
+
 static void on_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data) {
-    if (url_player_is_active()) url_player_stop();
     (void)cls; (void)ntp;
-    if (!data || !data->data || data->data_len <= 0) return;
+    if (!data || !data->data || data->data_len <= 0 || data->data[0] == 1) return;
+    if (url_player_is_active()) url_player_stop();
     g_video_frames++;
     if (g_video_frames == 1) {
         printf("[VIDEO] Primer frame recibido (%d bytes), abriendo ventana Direct3D 11...\n", data->data_len);
@@ -798,6 +814,7 @@ int main(int argc, char *argv[]) {
     try_bind_video_resume(cbs, 0);
     try_bind_video_report_size(cbs, 0);
     try_bind_video_set_codec(cbs, 0);
+    cbs.video_set_codec = on_video_set_codec;
     try_bind_audio_stop_coverart_rendering(cbs, 0);
     try_bind_audio_set_client_volume(cbs, 0);
     try_bind_audio_get_format(cbs, 0);
@@ -860,7 +877,7 @@ int main(int argc, char *argv[]) {
     dnssd_set_airplay_features(dnssd, 0, 1);  /* AirPlay video URL */
     dnssd_set_airplay_features(dnssd, 4, 1);  /* HLS */
     dnssd_set_airplay_features(dnssd, 32, 0); /* Supports initialVolume */
-    dnssd_set_airplay_features(dnssd, 42, 0); /* Espejo H.264 */
+    dnssd_set_airplay_features(dnssd, 42, 1); /* Soporte Mirroring H.264 + H.265/HEVC */
     raop_set_dnssd(raop, dnssd);
 
     raop_set_plist(raop, "hls", 1);
@@ -890,6 +907,16 @@ int main(int argc, char *argv[]) {
     ULONGLONG pipe_stall_since = 0;
     while (g_keep_running && raop_is_running(raop)) {
         Sleep(200);
+        if (video_consume_power_resume()) {
+            diag_log("RED", "Reanudacion tras suspension detectada; re-registrando Bonjour/mDNS...");
+            Sleep(1500);
+            dnssd_unregister_raop(dnssd);
+            dnssd_unregister_airplay(dnssd);
+            Sleep(150);
+            dnssd_register_raop(dnssd, port);
+            dnssd_register_airplay(dnssd, port);
+            diag_log("RED", "Servicios AirPlay/RAOP re-anunciados en puerto %u.", (unsigned)port);
+        }
         if (InterlockedExchange(&g_disconnect_session_req, 0)) {
             diag_log("SESION", "Ventana cerrada: desconectando sesion AirPlay activa...");
             InterlockedExchange(&g_conn_count, 0);
