@@ -1,9 +1,9 @@
-﻿param([switch]$MonitorBackground, [switch]$MonitorHttp, [switch]$AutoInstall, [switch]$OpenAyuda, [switch]$Uninstall)
+param([switch]$MonitorBackground, [switch]$MonitorHttp, [switch]$AutoInstall, [switch]$OpenAyuda, [switch]$Uninstall)
 $global:CodigoEnMemoria = (Get-PSCallStack)[0].Position.StartScriptPosition.GetFullScript()
 $global:SalirSinVentana = $false
 $global:AppIsRunning = $false
 
-$AppVersion         = "v3.2"
+$AppVersion         = "v3.3"
 $GitHubRepo         = "brandown02/AirDrop-like-thing-for-Windows"
 $UpdateAssetName = "AirDrop.thing.ps1"
 $AirPlayAssetName = "AirPlayReceiver.exe"
@@ -2129,6 +2129,51 @@ $d_FadeFilaPC = "0:0:0.3"
             </Style.Triggers>
         </Style>
 
+        <Style TargetType="RadioButton" x:Key="MacSegmentBtn">
+            <Setter Property="Foreground" Value="#1D1D1F"/>
+            <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="SegBg" Background="{TemplateBinding Background}" CornerRadius="5.5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="False"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="IsChecked" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="SegBg" Property="Background" Value="#12000000"/>
+                            </MultiTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
+                    <Setter Property="Foreground" Value="#86868B"/>
+                </DataTrigger>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                    <Setter Property="FontWeight" Value="SemiBold"/>
+                </Trigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsChecked, RelativeSource={RelativeSource Self}}" Value="True"/>
+                        <Condition Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="False"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Foreground" Value="#F2F2F7"/>
+                </MultiDataTrigger>
+            </Style.Triggers>
+        </Style>
+
         <Style TargetType="CheckBox" x:Key="MacCheckbox">
             <Setter Property="Foreground" Value="#1D1D1F"/>
             <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI"/>
@@ -3663,14 +3708,114 @@ $d_FadeFilaPC = "0:0:0.3"
                                                 <Button x:Name="BtnAirPlayAction" Content="Descargar" FontSize="12" HorizontalAlignment="Right" Margin="0" Padding="10,3" VerticalAlignment="Center" Style="{StaticResource BotonMacSecundario}"/>
                                             </Grid>
                                             <TextBlock x:Name="TxtAirPlayDesc" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12" Foreground="#48484A" LineHeight="17" Text="Recib&#x00ED; video, m&#x00FA;sica y duplicaci&#x00F3;n de pantalla desde tu iPhone por AirPlay. 'Eliminar' cierra el receptor, quita su inicio con Windows y borra el m&#x00F3;dulo y su configuraci&#x00F3;n." TextWrapping="Wrap"/>
-                                            <Grid x:Name="PanelAirPlayStartup" Visibility="Collapsed" Margin="0,8,0,0">
-                                                <Grid.RowDefinitions>
-                                                    <RowDefinition Height="1"/>
-                                                    <RowDefinition Height="Auto"/>
-                                                </Grid.RowDefinitions>
-                                                <Rectangle Grid.Row="0" Height="1" Fill="#EFEFF4"/>
-                                                <CheckBox x:Name="ChkAirPlayWindows" Grid.Row="1" Style="{StaticResource MacCheckbox}" Content="Iniciar con Windows" FontSize="12.5" Margin="0,8,0,0"/>
-                                            </Grid>
+                                            <StackPanel x:Name="PanelAirPlayStartup" Visibility="Collapsed" Margin="0,8,0,0">
+                                                <Rectangle Height="1" Fill="#EFEFF4"/>
+                                                <CheckBox x:Name="ChkAirPlayWindows" Style="{StaticResource MacCheckbox}" Content="Iniciar con Windows" FontSize="12.5" Margin="0,8,0,8"/>
+
+                                                <Rectangle Height="1" Fill="#EFEFF4"/>
+                                                <CheckBox x:Name="ChkAirPlayTopmost" Style="{StaticResource MacCheckbox}" Content="Siempre visible" FontSize="12.5" Margin="0,8,0,8"/>
+
+                                                <Rectangle Height="1" Fill="#EFEFF4"/>
+                                                <CheckBox x:Name="ChkAirPlayAspect" Style="{StaticResource MacCheckbox}" Content="Mantener relaci&#x00F3;n de aspecto" FontSize="12.5" Margin="0,8,0,8"/>
+
+                                                <Rectangle Height="1" Fill="#EFEFF4"/>
+                                                <Grid Margin="0,5,0,5">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="TxtAirPlayCalidad" Grid.Column="0" Text="Calidad" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12.5" Foreground="#1D1D1F" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                    <Border Grid.Column="1" Background="#EBEBF0" CornerRadius="7" Padding="2" Width="228" Height="26" VerticalAlignment="Center">
+                                                        <Grid x:Name="SegAirPlayQuality">
+                                                            <Grid Panel.ZIndex="0" IsHitTestVisible="False">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border x:Name="AirPlayQualityPill" Grid.Column="0" CornerRadius="5.5">
+                                                                    <Border.Style>
+                                                                        <Style TargetType="Border">
+                                                                            <Setter Property="Background" Value="#007AFF"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
+                                                                                    <Setter Property="Background" Value="#AEAEB2"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </Border.Style>
+                                                                    <Border.Effect>
+                                                                        <DropShadowEffect Color="Black" BlurRadius="3" ShadowDepth="0.6" Opacity="0.14" Direction="270"/>
+                                                                    </Border.Effect>
+                                                                    <Border.RenderTransform>
+                                                                        <TranslateTransform x:Name="AirPlayQualityPillTx" X="0"/>
+                                                                    </Border.RenderTransform>
+                                                                </Border>
+                                                            </Grid>
+                                                            <Grid Panel.ZIndex="2">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <RadioButton x:Name="RbAirPlayQ720"  Grid.Column="0" GroupName="AirPlayQuality" Tag="low"      Content="720p"  Style="{StaticResource MacSegmentBtn}"/>
+                                                                <RadioButton x:Name="RbAirPlayQ1080" Grid.Column="1" GroupName="AirPlayQuality" Tag="balanced" Content="1080p" Style="{StaticResource MacSegmentBtn}"/>
+                                                                <RadioButton x:Name="RbAirPlayQ1440" Grid.Column="2" GroupName="AirPlayQuality" Tag="high"     Content="1440p" Style="{StaticResource MacSegmentBtn}"/>
+                                                                <RadioButton x:Name="RbAirPlayQ4K"   Grid.Column="3" GroupName="AirPlayQuality" Tag="ultra"    Content="4K"    Style="{StaticResource MacSegmentBtn}"/>
+                                                            </Grid>
+                                                        </Grid>
+                                                    </Border>
+                                                </Grid>
+
+                                                <Rectangle Height="1" Fill="#EFEFF4"/>
+                                                <Grid Margin="0,5,0,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="TxtAirPlayFps" Grid.Column="0" Text="Cuadros por segundo" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12.5" Foreground="#1D1D1F" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                    <Border Grid.Column="1" Background="#EBEBF0" CornerRadius="7" Padding="2" Width="116" Height="26" VerticalAlignment="Center">
+                                                        <Grid x:Name="SegAirPlayFps">
+                                                            <Grid Panel.ZIndex="0" IsHitTestVisible="False">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border x:Name="AirPlayFpsPill" Grid.Column="0" CornerRadius="5.5">
+                                                                    <Border.Style>
+                                                                        <Style TargetType="Border">
+                                                                            <Setter Property="Background" Value="#007AFF"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
+                                                                                    <Setter Property="Background" Value="#AEAEB2"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </Border.Style>
+                                                                    <Border.Effect>
+                                                                        <DropShadowEffect Color="Black" BlurRadius="3" ShadowDepth="0.6" Opacity="0.14" Direction="270"/>
+                                                                    </Border.Effect>
+                                                                    <Border.RenderTransform>
+                                                                        <TranslateTransform x:Name="AirPlayFpsPillTx" X="0"/>
+                                                                    </Border.RenderTransform>
+                                                                </Border>
+                                                            </Grid>
+                                                            <Grid Panel.ZIndex="2">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <RadioButton x:Name="RbAirPlayFps30" Grid.Column="0" GroupName="AirPlayFps" Tag="30" Content="30" Style="{StaticResource MacSegmentBtn}"/>
+                                                                <RadioButton x:Name="RbAirPlayFps60" Grid.Column="1" GroupName="AirPlayFps" Tag="60" Content="60" Style="{StaticResource MacSegmentBtn}"/>
+                                                            </Grid>
+                                                        </Grid>
+                                                    </Border>
+                                                </Grid>
+
+                                                <TextBlock x:Name="TxtAirPlayReconnectNote" Text="Calidad y FPS se aplican al reconectar Duplicar pantalla." FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="11" Foreground="#86868B" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                            </StackPanel>
                                         </StackPanel>
                                     </Border>
 
@@ -3795,6 +3940,7 @@ $global:Window.Add_Closed({
 })
 
 $global:Window.Add_Deactivated({
+    if ($global:TimerCheckActivate) { $global:TimerCheckActivate.Stop() }
     # Auto-pausar si hay una animación corriendo y no estaba ya pausada manualmente
     if ($global:AnimacionEnCurso -and -not $global:AnimacionPausada -and -not $global:InterrumpirAnimacion) {
         $global:PausaAutomatica = $true
@@ -3821,9 +3967,14 @@ $global:Window.Add_Activated({
         $global:TimerCheckActivate.Interval = [TimeSpan]::FromMilliseconds(250)
         $global:TimerCheckActivate.Add_Tick({
             $global:TimerCheckActivate.Stop()
-            Actualizar-EstadoSwitchRed
-            Actualizar-EstadoSwitchWindows
-            if (Get-Command Actualizar-UIAirPlay -ErrorAction SilentlyContinue) { Actualizar-UIAirPlay }
+            if (-not $global:Window.IsActive) { return }
+            if ($BodyPrincipal -and $BodyPrincipal.IsVisible) {
+                Actualizar-EstadoSwitchWindows
+                Actualizar-EstadoSwitchRedAsync
+            }
+            if ($TxtAirPlayDesc -and $TxtAirPlayDesc.IsVisible -and (Get-Command Actualizar-UIAirPlay -ErrorAction SilentlyContinue)) {
+                Actualizar-UIAirPlay
+            }
         })
         $global:TimerCheckActivate.Start()
     }
@@ -4799,9 +4950,12 @@ $global:Window.Add_Loaded({
         $global:PanelPrevioBotones  = $BotonesPrincipal
         $global:TeniasHeaderVisible = $true
 
+        $global:HeaderMacVisible = $false
         $BtnLogo.Opacity = 0.0
+        $BtnLogo.Visibility = "Hidden"
         $BtnLogo.IsHitTestVisible = $false
         $TxtAirDropTitle.Opacity = 0.0
+        $TxtAirDropTitle.Visibility = "Hidden"
         $TxtAirDropTitle.IsHitTestVisible = $false
 
         $BodyPrincipal.Visibility = "Collapsed"
@@ -5118,6 +5272,86 @@ function Actualizar-EstadoSwitchRed {
     $global:IgnorarClick = $false
 }
 
+$global:RedCheckBusy = $false
+function Actualizar-EstadoSwitchRedAsync {
+    if ($global:RedCheckBusy) { return }
+    $global:RedCheckBusy = $true
+
+    $cfg = Get-AppConfig
+    $modo = if ($cfg.Modo -ieq "SMB") { "SMB" } else { "HTTP" }
+    $carpeta = [string]$cfg.Carpeta
+    $fnHttp = if (Test-Path Function:\Test-HttpPermissions) { ${function:Test-HttpPermissions}.ToString() } else { "" }
+    $fnSmb  = if (Test-Path Function:\Test-AirDropConditions) { ${function:Test-AirDropConditions}.ToString() } else { "" }
+
+    $syncRed = [hashtable]::Synchronized(@{
+        Done   = $false
+        Ok     = $false
+        Activo = $false
+    })
+
+    $psWorker = [powershell]::Create()
+    try {
+        foreach ($v in (Get-Variable -Scope Script -ErrorAction SilentlyContinue)) {
+            if (($v.Options -band [System.Management.Automation.ScopedItemOptions]::Constant) -or
+                ($v.Options -band [System.Management.Automation.ScopedItemOptions]::ReadOnly)) { continue }
+            if ($v.Value -is [string] -or $v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [bool]) {
+                try { $psWorker.Runspace.SessionStateProxy.SetVariable($v.Name, $v.Value) } catch {}
+            }
+        }
+
+        [void]$psWorker.AddScript({
+            param($Modo, $Carpeta, $FnHttpBody, $FnSmbBody, $Sync)
+            try {
+                if ($FnHttpBody) { Set-Item -Path Function:\Test-HttpPermissions -Value $FnHttpBody }
+                if ($FnSmbBody)  { Set-Item -Path Function:\Test-AirDropConditions -Value $FnSmbBody }
+                $res = $false
+                if ($Modo -eq "HTTP") {
+                    $res = Test-HttpPermissions
+                } elseif ($Carpeta -and (Test-Path -LiteralPath $Carpeta)) {
+                    $res = Test-AirDropConditions -Path $Carpeta
+                }
+                $Sync.Activo = [bool]$res
+                $Sync.Ok = $true
+            } catch {
+                $Sync.Ok = $false
+            } finally {
+                $Sync.Done = $true
+            }
+        }).AddArgument($modo).AddArgument($carpeta).AddArgument($fnHttp).AddArgument($fnSmb).AddArgument($syncRed)
+
+        $iar = $psWorker.BeginInvoke()
+
+        $pollTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $pollTimer.Interval = [TimeSpan]::FromMilliseconds(60)
+        $pollTimer.Add_Tick({
+            if (-not $syncRed.Done) { return }
+            $pollTimer.Stop()
+            try { $psWorker.EndInvoke($iar) } catch {}
+            try { $psWorker.Dispose() } catch {}
+            $global:RedCheckBusy = $false
+
+            if ($syncRed.Ok) {
+                if ($modo -eq "SMB" -and $syncRed.Activo) {
+                    $cfgNow = Get-AppConfig
+                    if ([string]::IsNullOrWhiteSpace($cfgNow.CarpetaActiva) -and $carpeta) {
+                        $cfgNow.CarpetaActiva = $carpeta
+                        Save-AppConfig $cfgNow
+                    }
+                }
+                if ($ChkCompartida) {
+                    $global:IgnorarClick = $true
+                    $ChkCompartida.IsChecked = [bool]$syncRed.Activo
+                    $global:IgnorarClick = $false
+                }
+            }
+        }.GetNewClosure())
+        $pollTimer.Start()
+    } catch {
+        try { $psWorker.Dispose() } catch {}
+        $global:RedCheckBusy = $false
+    }
+}
+
 # ==========================================================
 # VERIFICADOR DE ACTUALIZACIONES (GITHUB RELEASES ASINCRONO)
 # ==========================================================
@@ -5384,7 +5618,27 @@ $BtnAirPlayAction        = $global:Window.FindName("BtnAirPlayAction")
 $TxtAirPlayDesc          = $global:Window.FindName("TxtAirPlayDesc")
 $PanelAirPlayStartup     = $global:Window.FindName("PanelAirPlayStartup")
 $ChkAirPlayWindows       = $global:Window.FindName("ChkAirPlayWindows")
+$TxtAirPlayCalidad       = $global:Window.FindName("TxtAirPlayCalidad")
+$TxtAirPlayFps           = $global:Window.FindName("TxtAirPlayFps")
+$TxtAirPlayReconnectNote = $global:Window.FindName("TxtAirPlayReconnectNote")
+$SegAirPlayQuality       = $global:Window.FindName("SegAirPlayQuality")
+$AirPlayQualityPill      = $global:Window.FindName("AirPlayQualityPill")
+$AirPlayQualityPillTx    = $global:Window.FindName("AirPlayQualityPillTx")
+$RbAirPlayQ720           = $global:Window.FindName("RbAirPlayQ720")
+$RbAirPlayQ1080          = $global:Window.FindName("RbAirPlayQ1080")
+$RbAirPlayQ1440          = $global:Window.FindName("RbAirPlayQ1440")
+$RbAirPlayQ4K            = $global:Window.FindName("RbAirPlayQ4K")
+$SegAirPlayFps           = $global:Window.FindName("SegAirPlayFps")
+$AirPlayFpsPill          = $global:Window.FindName("AirPlayFpsPill")
+$AirPlayFpsPillTx        = $global:Window.FindName("AirPlayFpsPillTx")
+$RbAirPlayFps30          = $global:Window.FindName("RbAirPlayFps30")
+$RbAirPlayFps60          = $global:Window.FindName("RbAirPlayFps60")
+$ChkAirPlayTopmost       = $global:Window.FindName("ChkAirPlayTopmost")
+$ChkAirPlayAspect        = $global:Window.FindName("ChkAirPlayAspect")
 $global:AirPlayState     = "Idle"   # Idle | Downloading | Error
+$global:IgnorarClickAirPlayCfg = $false
+$global:AirPlayQualityIdx      = 2
+$global:AirPlayFpsIdx          = 1
 $global:AirPlayPct       = -1
 $global:AirPlayBusy      = $false
 $global:IgnorarClickAirPlayWin = $false
@@ -5448,6 +5702,7 @@ function Actualizar-UIAirPlay {
             $ChkAirPlayWindows.IsChecked   = Test-AirPlayStartupEnabled
             $global:IgnorarClickAirPlayWin = $false
         }
+        Sync-AirPlaySettingsUI
     } else {
         $BtnAirPlayAction.Content        = Get-LangString "BtnAirPlayDescargar"
         $BtnAirPlayAction.Style          = $global:Window.FindResource("BotonMacSecundario")
@@ -5459,6 +5714,213 @@ function Actualizar-UIAirPlay {
             $TxtAirPlayDesc.Text = Get-LangString "TxtAirPlayDesc"
         }
     }
+}
+
+function Get-AirPlayConfig {
+    $cfg = @{
+        "preset"        = "high"
+        "fps"           = "60"
+        "always_on_top" = "1"
+        "lock_aspect"   = "1"
+    }
+    try {
+        if (Test-Path -LiteralPath $airPlayCfgPath -PathType Leaf) {
+            $rawLines = [System.IO.File]::ReadAllLines($airPlayCfgPath, [System.Text.Encoding]::UTF8)
+            foreach ($ln in $rawLines) {
+                $t = $ln.Trim()
+                if (-not $t -or $t.StartsWith("#")) { continue }
+                $eq = $t.IndexOf("=")
+                if ($eq -le 0) { continue }
+                $k = $t.Substring(0, $eq).Trim().ToLowerInvariant()
+                $v = $t.Substring($eq + 1).Trim()
+                if ($cfg.ContainsKey($k)) { $cfg[$k] = $v }
+            }
+        }
+    } catch {}
+    return $cfg
+}
+
+function Set-AirPlayConfigValues {
+    param([hashtable]$Updates)
+    if (-not $Updates -or $Updates.Count -eq 0) { return }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    for ($try = 0; $try -lt 4; $try++) {
+        try {
+            $linesOut = New-Object System.Collections.Generic.List[string]
+            $seen = @{}
+            if (Test-Path -LiteralPath $airPlayCfgPath -PathType Leaf) {
+                $existing = [System.IO.File]::ReadAllLines($airPlayCfgPath, [System.Text.Encoding]::UTF8)
+                foreach ($ln in $existing) {
+                    $t = $ln.Trim()
+                    $eq = if ($t -and -not $t.StartsWith("#")) { $t.IndexOf("=") } else { -1 }
+                    if ($eq -gt 0) {
+                        $k = $t.Substring(0, $eq).Trim().ToLowerInvariant()
+                        if ($Updates.ContainsKey($k)) {
+                            if (-not $seen.ContainsKey($k)) {
+                                $linesOut.Add("$k=$($Updates[$k])")
+                                $seen[$k] = $true
+                            }
+                            continue
+                        }
+                    }
+                    $linesOut.Add($ln)
+                }
+            } else {
+                $linesOut.Add("# Configuracion de AirPlay (se recarga automaticamente sin reiniciar)")
+                $defaults = [ordered]@{
+                    "preset"           = "high"
+                    "width"            = "0"
+                    "height"           = "0"
+                    "fps"              = "60"
+                    "vsync"            = "0"
+                    "audio_buffer_ms"  = "100"
+                    "lock_aspect"      = "1"
+                    "lyrics_offset_ms" = "2200"
+                    "always_on_top"    = "1"
+                    "volume_pct"       = "80"
+                }
+                foreach ($dk in $defaults.Keys) {
+                    $val = if ($Updates.ContainsKey($dk)) { $seen[$dk] = $true; $Updates[$dk] } else { $defaults[$dk] }
+                    $linesOut.Add("$dk=$val")
+                }
+            }
+            foreach ($uk in $Updates.Keys) {
+                if (-not $seen.ContainsKey($uk)) {
+                    $linesOut.Add("$uk=$($Updates[$uk])")
+                }
+            }
+            [System.IO.File]::WriteAllLines($airPlayCfgPath, $linesOut.ToArray(), $utf8NoBom)
+            return
+        } catch {
+            Start-Sleep -Milliseconds 40
+        }
+    }
+}
+
+function Set-AirPlayPillPosition {
+    param($Transform, $Pill, [int]$Index, [double]$FallbackW, [bool]$Animate)
+    if (-not $Transform) { return }
+    $slotW = if ($Pill -and $Pill.ActualWidth -gt 1) { [double]$Pill.ActualWidth } else { $FallbackW }
+    $targetX = [double]$Index * $slotW
+    if ($Animate -and $Pill -and $Pill.ActualWidth -gt 1) {
+        $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+        $anim.To = $targetX
+        $anim.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180))
+        $ease = New-Object System.Windows.Media.Animation.CubicEase
+        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+        $anim.EasingFunction = $ease
+        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($anim, 144)
+        $Transform.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $anim)
+    } else {
+        $Transform.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null)
+        $Transform.X = $targetX
+    }
+}
+
+function Sync-AirPlaySettingsUI {
+    if (-not (Test-AirPlayInstalled)) { return }
+    if ($TxtAirPlayCalidad)       { $TxtAirPlayCalidad.Text       = Get-LangString "TxtAirPlayCalidad" }
+    if ($TxtAirPlayFps)           { $TxtAirPlayFps.Text           = Get-LangString "TxtAirPlayFps" }
+    if ($TxtAirPlayReconnectNote) { $TxtAirPlayReconnectNote.Text = Get-LangString "TxtAirPlayReconnectNote" }
+    if ($ChkAirPlayTopmost)       { $ChkAirPlayTopmost.Content    = Get-LangString "ChkAirPlayTopmost" }
+    if ($ChkAirPlayAspect)        { $ChkAirPlayAspect.Content     = Get-LangString "ChkAirPlayAspect" }
+
+    if ($RbAirPlayQ720)  { $RbAirPlayQ720.Content  = "720p" }
+    if ($RbAirPlayQ1080) { $RbAirPlayQ1080.Content = "1080p" }
+    if ($RbAirPlayQ1440) { $RbAirPlayQ1440.Content = "1440p" }
+    if ($RbAirPlayQ4K)   { $RbAirPlayQ4K.Content   = "4K" }
+    if ($RbAirPlayFps30) { $RbAirPlayFps30.Content = "30" }
+    if ($RbAirPlayFps60) { $RbAirPlayFps60.Content = "60" }
+
+    $cfg = Get-AirPlayConfig
+    $global:IgnorarClickAirPlayCfg = $true
+    try {
+        $preset = ([string]$cfg["preset"]).ToLowerInvariant()
+        $qIdx = switch ($preset) {
+            "low"      { 0 }
+            "balanced" { 1 }
+            "high"     { 2 }
+            "ultra"    { 3 }
+            default    { 2 }
+        }
+        $global:AirPlayQualityIdx = $qIdx
+        $qBtns = @($RbAirPlayQ720, $RbAirPlayQ1080, $RbAirPlayQ1440, $RbAirPlayQ4K)
+        if ($qBtns[$qIdx]) { $qBtns[$qIdx].IsChecked = $true }
+        Set-AirPlayPillPosition -Transform $AirPlayQualityPillTx -Pill $AirPlayQualityPill -Index $qIdx -FallbackW 56 -Animate $false
+
+        $fpsInt = 60
+        [void][int]::TryParse([string]$cfg["fps"], [ref]$fpsInt)
+        $fIdx = if ($fpsInt -le 30) { 0 } else { 1 }
+        $global:AirPlayFpsIdx = $fIdx
+        $fBtns = @($RbAirPlayFps30, $RbAirPlayFps60)
+        if ($fBtns[$fIdx]) { $fBtns[$fIdx].IsChecked = $true }
+        Set-AirPlayPillPosition -Transform $AirPlayFpsPillTx -Pill $AirPlayFpsPill -Index $fIdx -FallbackW 56 -Animate $false
+
+        if ($ChkAirPlayTopmost) { $ChkAirPlayTopmost.IsChecked = ([string]$cfg["always_on_top"] -ne "0") }
+        if ($ChkAirPlayAspect)  { $ChkAirPlayAspect.IsChecked  = ([string]$cfg["lock_aspect"] -ne "0") }
+    } finally {
+        $global:IgnorarClickAirPlayCfg = $false
+    }
+}
+
+$onAirPlayQualityChecked = {
+    param($sender, $e)
+    if ($global:IgnorarClickAirPlayCfg) { return }
+    $idx = [int][System.Windows.Controls.Grid]::GetColumn($sender)
+    $global:AirPlayQualityIdx = $idx
+    Set-AirPlayPillPosition -Transform $AirPlayQualityPillTx -Pill $AirPlayQualityPill -Index $idx -FallbackW 56 -Animate $true
+    Set-AirPlayConfigValues -Updates @{
+        "preset" = [string]$sender.Tag
+        "width"  = "0"
+        "height" = "0"
+    }
+}
+foreach ($rb in @($RbAirPlayQ720, $RbAirPlayQ1080, $RbAirPlayQ1440, $RbAirPlayQ4K)) {
+    if ($rb) { $rb.Add_Checked($onAirPlayQualityChecked) }
+}
+
+$onAirPlayFpsChecked = {
+    param($sender, $e)
+    if ($global:IgnorarClickAirPlayCfg) { return }
+    $idx = [int][System.Windows.Controls.Grid]::GetColumn($sender)
+    $global:AirPlayFpsIdx = $idx
+    Set-AirPlayPillPosition -Transform $AirPlayFpsPillTx -Pill $AirPlayFpsPill -Index $idx -FallbackW 56 -Animate $true
+    Set-AirPlayConfigValues -Updates @{
+        "fps" = [string]$sender.Tag
+    }
+}
+foreach ($rb in @($RbAirPlayFps30, $RbAirPlayFps60)) {
+    if ($rb) { $rb.Add_Checked($onAirPlayFpsChecked) }
+}
+
+if ($SegAirPlayQuality) {
+    $SegAirPlayQuality.Add_SizeChanged({
+        Set-AirPlayPillPosition -Transform $AirPlayQualityPillTx -Pill $AirPlayQualityPill -Index $global:AirPlayQualityIdx -FallbackW 56 -Animate $false
+    })
+}
+if ($SegAirPlayFps) {
+    $SegAirPlayFps.Add_SizeChanged({
+        Set-AirPlayPillPosition -Transform $AirPlayFpsPillTx -Pill $AirPlayFpsPill -Index $global:AirPlayFpsIdx -FallbackW 56 -Animate $false
+    })
+}
+if ($ChkAirPlayTopmost) {
+    $ChkAirPlayTopmost.Add_Click({
+        if ($global:IgnorarClickAirPlayCfg) { return }
+        $val = if ($ChkAirPlayTopmost.IsChecked) { "1" } else { "0" }
+        Set-AirPlayConfigValues -Updates @{ "always_on_top" = $val }
+    })
+}
+if ($ChkAirPlayAspect) {
+    $ChkAirPlayAspect.Add_Click({
+        if ($global:IgnorarClickAirPlayCfg) { return }
+        $val = if ($ChkAirPlayAspect.IsChecked) { "1" } else { "0" }
+        Set-AirPlayConfigValues -Updates @{ "lock_aspect" = $val }
+    })
+}
+if ($PanelAirPlayStartup) {
+    $PanelAirPlayStartup.Add_IsVisibleChanged({
+        if ($PanelAirPlayStartup.IsVisible) { Sync-AirPlaySettingsUI }
+    })
 }
 
 function Start-AirPlayModuleDownload {
@@ -5752,14 +6214,20 @@ function Transicion-Paneles {
     }
 }
 
+$global:HeaderMacVisible = $true
 function Animar-HeaderMac([bool]$Mostrar) {
+    $global:HeaderMacVisible = $Mostrar
+    if ($global:TimerHeaderMac) { $global:TimerHeaderMac.Stop() }
+
     $dur  = New-Object System.Windows.Duration([TimeSpan]::FromMilliseconds($(if ($Mostrar) { 240 } else { 140 })))
     $ease = New-Object System.Windows.Media.Animation.CubicEase -Property @{ EasingMode = $(if ($Mostrar) { 'EaseOut' } else { 'EaseIn' }) }
 
     $thickZero = New-Object System.Windows.Thickness(0, 0, 0, 0)
     $thickUp   = New-Object System.Windows.Thickness(0, -10, 0, 10)
 
-    $animOp    = New-Object System.Windows.Media.Animation.DoubleAnimation($(if ($Mostrar) { 0.0 } else { 1.0 }), $(if ($Mostrar) { 1.0 } else { 0.0 }), $dur) -Property @{ EasingFunction = $ease }
+    $fromOp    = if ($Mostrar) { 0.0 } else { [double]$BtnLogo.Opacity }
+    $toOp      = if ($Mostrar) { 1.0 } else { 0.0 }
+    $animOp    = New-Object System.Windows.Media.Animation.DoubleAnimation($fromOp, $toOp, $dur) -Property @{ EasingFunction = $ease }
     $animSlide = New-Object System.Windows.Media.Animation.ThicknessAnimation($(if ($Mostrar) { $thickUp } else { $thickZero }), $(if ($Mostrar) { $thickZero } else { $thickUp }), $dur) -Property @{ EasingFunction = $ease }
     [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($animOp, 144)
     [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($animSlide, 144)
@@ -5772,7 +6240,9 @@ function Animar-HeaderMac([bool]$Mostrar) {
         $TxtAirDropTitle.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
         $BtnLogo.BeginAnimation([System.Windows.FrameworkElement]::MarginProperty, $null)
         $TxtAirDropTitle.BeginAnimation([System.Windows.FrameworkElement]::MarginProperty, $null)
-        
+
+        $BtnLogo.Visibility = "Visible"
+        $TxtAirDropTitle.Visibility = "Visible"
         $BtnLogo.Opacity = 0.0
         $BtnLogo.Margin = $thickUp
         $TxtAirDropTitle.Opacity = 0.0
@@ -5789,23 +6259,32 @@ function Animar-HeaderMac([bool]$Mostrar) {
     $TxtAirDropTitle.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $animOp)
     $TxtAirDropTitle.BeginAnimation([System.Windows.FrameworkElement]::MarginProperty, $animSlide)
 
+    $global:TimerHeaderMac = New-Object System.Windows.Threading.DispatcherTimer
     if ($Mostrar) {
-        if ($global:TimerHeaderMac) { $global:TimerHeaderMac.Stop() }
-        $global:TimerHeaderMac = New-Object System.Windows.Threading.DispatcherTimer
         $global:TimerHeaderMac.Interval = [TimeSpan]::FromMilliseconds(320)
         $global:TimerHeaderMac.Add_Tick({
             $global:TimerHeaderMac.Stop()
-            # Al terminar la transición, "soltamos" la propiedad Opacity
-            # para que el gatillo de atenuación al perder el foco vuelva a funcionar
+            if (-not $global:HeaderMacVisible) { return }
             $BtnLogo.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
             $TxtAirDropTitle.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
             $BtnLogo.ClearValue([System.Windows.UIElement]::OpacityProperty)
             $TxtAirDropTitle.ClearValue([System.Windows.UIElement]::OpacityProperty)
         })
-        $global:TimerHeaderMac.Start()
+    } else {
+        $global:TimerHeaderMac.Interval = [TimeSpan]::FromMilliseconds(145)
+        $global:TimerHeaderMac.Add_Tick({
+            $global:TimerHeaderMac.Stop()
+            if ($global:HeaderMacVisible) { return }
+            $BtnLogo.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+            $TxtAirDropTitle.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+            $BtnLogo.Opacity = 0.0
+            $TxtAirDropTitle.Opacity = 0.0
+            $BtnLogo.Visibility = "Hidden"
+            $TxtAirDropTitle.Visibility = "Hidden"
+        })
     }
+    $global:TimerHeaderMac.Start()
 }
-
 function Set-WpfImage($b64, $control, $vectorControl = $null) {
     if (-not [string]::IsNullOrWhiteSpace($b64)) {
         try {
