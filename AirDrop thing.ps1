@@ -4353,6 +4353,11 @@ $global:DictLangs["es"] = @{
         "BtnAirPlayDescargando"      = "Descargando..."
         "BtnAirPlayEliminar"         = "Eliminar"
         "ChkAirPlayWindows"          = "Iniciar con Windows"
+        "TxtAirPlayCalidad"          = "Calidad"
+        "TxtAirPlayFps"              = "Cuadros por segundo"
+        "TxtAirPlayReconnectNote"    = "Calidad y FPS se aplican al reconectar Duplicar pantalla."
+        "ChkAirPlayTopmost"          = "Siempre visible"
+        "ChkAirPlayAspect"           = "Mantener relaci$([char]0x00F3)n de aspecto"
     }
 }
 
@@ -4526,6 +4531,11 @@ $global:DictLangs["en"] = @{
         "BtnAirPlayDescargando"      = "Downloading..."
         "BtnAirPlayEliminar"         = "Remove"
         "ChkAirPlayWindows"          = "Start with Windows"
+        "TxtAirPlayCalidad"          = "Quality"
+        "TxtAirPlayFps"              = "Frame rate"
+        "TxtAirPlayReconnectNote"    = "Quality and FPS apply when reconnecting Screen Mirroring."
+        "ChkAirPlayTopmost"          = "Always on top"
+        "ChkAirPlayAspect"           = "Keep aspect ratio"
     }
 }
 
