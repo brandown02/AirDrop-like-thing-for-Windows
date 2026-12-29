@@ -3,7 +3,7 @@ $global:CodigoEnMemoria = (Get-PSCallStack)[0].Position.StartScriptPosition.GetF
 $global:SalirSinVentana = $false
 $global:AppIsRunning = $false
 
-$AppVersion         = "v3.4"
+$AppVersion         = "v3.5"
 $GitHubRepo         = "brandown02/AirDrop-like-thing-for-Windows"
 $UpdateAssetName = "AirDrop.thing.ps1"
 $AirPlayAssetName = "AirPlayReceiver.exe"
