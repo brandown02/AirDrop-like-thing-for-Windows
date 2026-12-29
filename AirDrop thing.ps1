@@ -3,7 +3,7 @@ $global:CodigoEnMemoria = (Get-PSCallStack)[0].Position.StartScriptPosition.GetF
 $global:SalirSinVentana = $false
 $global:AppIsRunning = $false
 
-$AppVersion         = "v3.3"
+$AppVersion         = "v3.4"
 $GitHubRepo         = "brandown02/AirDrop-like-thing-for-Windows"
 $UpdateAssetName = "AirDrop.thing.ps1"
 $AirPlayAssetName = "AirPlayReceiver.exe"
@@ -63,6 +63,7 @@ $vbsMonitorSmbPath  = "$appDataFolder\Monitor_SMB.vbs"
 $vbsMonitorHttpPath = "$appDataFolder\Monitor_HTTP.vbs"
 $vbsGuiPath         = "$appDataFolder\GUI.vbs"
 $vbsUninstallPath   = "$appDataFolder\Uninstall.vbs"
+$vbsSendToPath      = "$appDataFolder\SendTo.vbs"
 $startMenuPath      = Join-Path ([Environment]::GetFolderPath('Programs')) "AirDrop.lnk"
 $uninstallRegPath   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AirDrop"
 $airPlayExePath     = Join-Path $appDataFolder $AirPlayExeName
@@ -245,8 +246,15 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) {
         e.Graphics.Clear(Color.FromArgb(245, 245, 247));
         using (Pen pen = new Pen(Color.FromArgb(28, 0, 0, 0))) {
-            int y = e.ToolStrip.Height / 2;
-            e.Graphics.DrawLine(pen, 12, y, e.ToolStrip.Width - 13, y);
+            ToolStripItem prev = null;
+            foreach (ToolStripItem item in e.ToolStrip.Items) {
+                if (!item.Available) continue;
+                if (prev != null) {
+                    int y = (prev.Bounds.Bottom + item.Bounds.Top) / 2;
+                    e.Graphics.DrawLine(pen, 12, y, e.ToolStrip.Width - 13, y);
+                }
+                prev = item;
+            }
         }
     }
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) {
@@ -297,17 +305,25 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
     }
 
     function Obtener-TextosTray {
-        $res = @{ Toast = "Se recibieron archivos"; Abrir = "Abrir AirDrop"; Salir = "Salir" }
+        $res = @{ Toast = "Se recibieron archivos"; Abrir = "Abrir"; Salir = "Salir"; IniciarAirPlay = "Iniciar AirPlay"; DetenerAirPlay = "Detener AirPlay" }
         try {
             if (Test-Path $jsonPath) {
                 $cData = Get-Content $jsonPath -Raw | ConvertFrom-Json
                 $lCode = if ($cData.Idioma) { $cData.Idioma } else { "es" }
+                if ($lCode -ieq "en") {
+                    $res.Abrir          = "Open"
+                    $res.Salir          = "Exit"
+                    $res.IniciarAirPlay = "Start AirPlay"
+                    $res.DetenerAirPlay = "Stop AirPlay"
+                }
                 $lFile = Join-Path $appDataFolder "Langs\$lCode.json"
                 if (Test-Path $lFile) {
                     $lStrings = ([System.IO.File]::ReadAllText($lFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json).Strings
-                    if ($lStrings.ToastRecibidos) { $res.Toast = $lStrings.ToastRecibidos }
-                    if ($lStrings.TrayAbrir)      { $res.Abrir = $lStrings.TrayAbrir }
-                    if ($lStrings.TraySalir)      { $res.Salir = $lStrings.TraySalir }
+                    if ($lStrings.ToastRecibidos)     { $res.Toast          = $lStrings.ToastRecibidos }
+                    if ($lStrings.TrayAbrir)          { $res.Abrir          = $lStrings.TrayAbrir }
+                    if ($lStrings.TraySalir)          { $res.Salir          = $lStrings.TraySalir }
+                    if ($lStrings.TrayIniciarAirPlay) { $res.IniciarAirPlay = $lStrings.TrayIniciarAirPlay }
+                    if ($lStrings.TrayDetenerAirPlay) { $res.DetenerAirPlay = $lStrings.TrayDetenerAirPlay }
                 }
             }
         } catch {}
@@ -320,6 +336,124 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
     $hiddenForm.Opacity = 0
     $null = $hiddenForm.Handle
 
+    # Recuperacion automatica de AirPlay al suspender/reanudar Windows (evita crash 0xc0000374)
+    $csharpPower = @(
+        'using System;',
+        'using System.Collections.Generic;',
+        'using System.Diagnostics;',
+        'using System.IO;',
+        'using System.Windows.Forms;',
+        'public class AirPlayPowerWatcher : NativeWindow {',
+        '    private const int WM_POWERBROADCAST = 0x0218;',
+        '    private const int PBT_APMSUSPEND = 0x0004;',
+        '    private const int PBT_APMRESUMESUSPEND = 0x0007;',
+        '    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;',
+        '    private readonly string _exePath;',
+        '    private readonly string _procName;',
+        '    private readonly string _workDir;',
+        '    private readonly Timer _resumeTimer;',
+        '    private bool _wasRunning = false;',
+        '    private DateTime _suspendUtc = DateTime.MinValue;',
+        '    public AirPlayPowerWatcher(Form form, string exePath) {',
+        '        _exePath = exePath;',
+        '        _workDir = Path.GetDirectoryName(exePath);',
+        '        _procName = Path.GetFileNameWithoutExtension(exePath);',
+        '        _resumeTimer = new Timer();',
+        '        _resumeTimer.Interval = 5500;',
+        '        _resumeTimer.Tick += OnResumeTick;',
+        '        this.AssignHandle(form.Handle);',
+        '        form.FormClosed += (s, e) => {',
+        '            try { _resumeTimer.Stop(); _resumeTimer.Dispose(); } catch {}',
+        '            try { this.ReleaseHandle(); } catch {}',
+        '        };',
+        '    }',
+        '    private Process[] GetTargetProcesses() {',
+        '        List<Process> list = new List<Process>();',
+        '        try {',
+        '            foreach (Process p in Process.GetProcessesByName(_procName)) {',
+        '                try {',
+        '                    if (string.Equals(p.MainModule.FileName, _exePath, StringComparison.OrdinalIgnoreCase)) {',
+        '                        list.Add(p);',
+        '                    } else {',
+        '                        p.Dispose();',
+        '                    }',
+        '                } catch {',
+        '                    p.Dispose();',
+        '                }',
+        '            }',
+        '        } catch {}',
+        '        return list.ToArray();',
+        '    }',
+        '    private void OnSuspend() {',
+        '        _resumeTimer.Stop();',
+        '        Process[] procs = GetTargetProcesses();',
+        '        if (procs.Length > 0) {',
+        '            _wasRunning = true;',
+        '            _suspendUtc = DateTime.UtcNow;',
+        '            foreach (Process p in procs) {',
+        '                try { p.Kill(); } catch {}',
+        '                try { p.Dispose(); } catch {}',
+        '            }',
+        '        } else {',
+        '            _wasRunning = false;',
+        '        }',
+        '    }',
+        '    private void OnResume() {',
+        '        if (!_wasRunning) return;',
+        '        _resumeTimer.Stop();',
+        '        _resumeTimer.Start();',
+        '    }',
+        '    private void OnResumeTick(object sender, EventArgs e) {',
+        '        _resumeTimer.Stop();',
+        '        if (!_wasRunning) return;',
+        '        _wasRunning = false;',
+        '        if (!File.Exists(_exePath)) return;',
+        '        Process[] procs = GetTargetProcesses();',
+        '        bool freshRunning = false;',
+        '        foreach (Process p in procs) {',
+        '            try {',
+        '                if (p.HasExited) continue;',
+        '                if (_suspendUtc != DateTime.MinValue && p.StartTime.ToUniversalTime() < _suspendUtc) {',
+        '                    try { p.Kill(); p.WaitForExit(1500); } catch {}',
+        '                } else {',
+        '                    freshRunning = true;',
+        '                }',
+        '            } catch {',
+        '                try { if (!p.HasExited) freshRunning = true; } catch {}',
+        '            } finally {',
+        '                try { p.Dispose(); } catch {}',
+        '            }',
+        '        }',
+        '        if (!freshRunning) {',
+        '            try {',
+        '                ProcessStartInfo psi = new ProcessStartInfo();',
+        '                psi.FileName = _exePath;',
+        '                psi.WorkingDirectory = _workDir;',
+        '                psi.UseShellExecute = true;',
+        '                Process.Start(psi);',
+        '            } catch {}',
+        '        }',
+        '    }',
+        '    protected override void WndProc(ref Message m) {',
+        '        if (m.Msg == WM_POWERBROADCAST) {',
+        '            long evt = m.WParam.ToInt64();',
+        '            if (evt == PBT_APMSUSPEND) {',
+        '                OnSuspend();',
+        '            } else if (evt == PBT_APMRESUMESUSPEND || evt == PBT_APMRESUMEAUTOMATIC) {',
+        '                OnResume();',
+        '            }',
+        '        }',
+        '        base.WndProc(ref m);',
+        '    }',
+        '}'
+    ) -join "`r`n"
+    if (-not ("AirPlayPowerWatcher" -as [type])) {
+        try { Add-Type -TypeDefinition $csharpPower -ReferencedAssemblies System.Windows.Forms.dll -ErrorAction SilentlyContinue } catch {}
+    }
+    if (("AirPlayPowerWatcher" -as [type]) -and $airPlayExePath) {
+        try { $global:AirPlayPowerWatcher = New-Object AirPlayPowerWatcher($hiddenForm, $airPlayExePath) } catch {}
+    }
+
     # ----------------------------------------------------------
     # MONITOR 1 (LEGADO): VIGILANCIA DE CARPETA SMB
     # ----------------------------------------------------------
@@ -330,6 +464,7 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
         $global:Cooldown = 5
 
         [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        [void][Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]
         [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
 
         $global:UltimaNotificacion = [datetime]::MinValue
@@ -354,18 +489,31 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
 
                     if (-not $CarpetaAbierta) {
                         $global:UltimaNotificacion = $Ahora
-                        if (Test-Path $global:RutaSonido) {
+                        $notifOn = $true; $sonidoOn = $true
+                        try {
+                            if (Test-Path $jsonPath) {
+                                $cNotif = Get-Content $jsonPath -Raw | ConvertFrom-Json
+                                if ($null -ne $cNotif.PSObject.Properties['Notificaciones'])     { $notifOn  = [bool]$cNotif.Notificaciones }
+                                if ($null -ne $cNotif.PSObject.Properties['SonidoNotificacion']) { $sonidoOn = [bool]$cNotif.SonidoNotificacion }
+                            }
+                        } catch {}
+                        if ($notifOn) {
+                            if ($sonidoOn -and (Test-Path $global:RutaSonido)) {
+                                try {
+                                    $player = New-Object System.Media.SoundPlayer($global:RutaSonido)
+                                    $player.Play()
+                                } catch {}
+                            }
                             try {
-                                $player = New-Object System.Media.SoundPlayer($global:RutaSonido)
-                                $player.Play()
+                                $tTexts = Obtener-TextosTray
+                                $textoSeguro = [System.Security.SecurityElement]::Escape($tTexts.Toast)
+                                $uriCarpeta  = [System.Security.SecurityElement]::Escape(([System.Uri]::new($global:RutaCarpeta)).AbsoluteUri)
+                                $toastXml = New-Object Windows.Data.Xml.Dom.XmlDocument
+                                $toastXml.LoadXml("<toast activationType='protocol' launch='$uriCarpeta'><visual><binding template='ToastGeneric'><text>$textoSeguro</text></binding></visual><audio silent='true'/></toast>")
+                                $toast = [Windows.UI.Notifications.ToastNotification]::new($toastXml)
+                                $global:Notifier.Show($toast)
                             } catch {}
                         }
-                        try {
-                            $tTexts = Obtener-TextosTray
-                            $toastXml = New-Object Windows.Data.Xml.Dom.XmlDocument
-                            $toastXml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$($tTexts.Toast)</text></binding></visual><audio silent='true'/></toast>")
-                            $global:Notifier.Show($toastXml)
-                        } catch {}
                         Start-Process "explorer.exe" $global:RutaCarpeta
                     }
                 }
@@ -421,6 +569,22 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
         $itemAbrir.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
         $itemAbrir.Add_Click({ Start-Process wscript.exe -ArgumentList "`"$vbsGuiPath`"" })
 
+        $itemAirPlaySmb = $menu.Items.Add($tInit.IniciarAirPlay)
+        $itemAirPlaySmb.Margin = New-Object System.Windows.Forms.Padding(0, 3, 0, 3)
+        $itemAirPlaySmb.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+        $itemAirPlaySmb.Visible = (Test-Path -LiteralPath $airPlayExePath -PathType Leaf)
+        $itemAirPlaySmb.Add_Click({
+            try {
+                $apProc = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+                $running = Get-Process -Name $apProc -ErrorAction SilentlyContinue
+                if ($running) {
+                    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+                } elseif (Test-Path -LiteralPath $airPlayExePath -PathType Leaf) {
+                    Start-Process -FilePath $airPlayExePath -WorkingDirectory $appDataFolder
+                }
+            } catch {}
+        })
+
         $itemSalir = $menu.Items.Add($tInit.Salir)
         $itemSalir.Margin = New-Object System.Windows.Forms.Padding(0, 3, 0, 0)
         $itemSalir.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
@@ -435,6 +599,13 @@ public class ModernMenuRenderer : ToolStripProfessionalRenderer {
                 $tNow = Obtener-TextosTray
                 $itemAbrir.Text = $tNow.Abrir
                 $itemSalir.Text = $tNow.Salir
+                $apInst = Test-Path -LiteralPath $airPlayExePath -PathType Leaf
+                $itemAirPlaySmb.Visible = $apInst
+                if ($apInst) {
+                    $apProc = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+                    $apRun  = [bool](Get-Process -Name $apProc -ErrorAction SilentlyContinue)
+                    $itemAirPlaySmb.Text = if ($apRun) { $tNow.DetenerAirPlay } else { $tNow.IniciarAirPlay }
+                }
                 $attrValue = 2
                 [Win32]::DwmSetWindowAttribute($menu.Handle, 33, [ref]$attrValue, 4) | Out-Null
             } catch {}
@@ -731,6 +902,8 @@ public static class ShellThumbnailV2 {
             $script:JsonCachePath   = $null
             $script:JsonCacheToken  = $Token
             $script:JsonCacheToast  = $null
+            $script:JsonCacheNotif  = $true
+            $script:JsonCacheSound  = $true
 
             function Sync-AirDropJson {
                 if (-not (Test-Path -LiteralPath $JsonAirDrop -PathType Leaf)) {
@@ -738,6 +911,8 @@ public static class ShellThumbnailV2 {
                     $script:JsonCachePath   = $null
                     $script:JsonCacheToken  = $Token
                     $script:JsonCacheToast  = $null
+                    $script:JsonCacheNotif  = $true
+                    $script:JsonCacheSound  = $true
                     return
                 }
                 try {
@@ -758,6 +933,13 @@ public static class ShellThumbnailV2 {
                         $script:JsonCacheToken = if ($null -ne $data -and $data.PSObject.Properties['TokenHttp'] -and -not [string]::IsNullOrWhiteSpace([string]$data.TokenHttp)) {
                             [string]$data.TokenHttp
                         } else { $Token }
+
+                        $script:JsonCacheNotif = if ($null -ne $data -and $data.PSObject.Properties['Notificaciones']) {
+                            [bool]$data.Notificaciones
+                        } else { $true }
+                        $script:JsonCacheSound = if ($null -ne $data -and $data.PSObject.Properties['SonidoNotificacion']) {
+                            [bool]$data.SonidoNotificacion
+                        } else { $true }
 
                         $script:JsonCacheToast = $null
                         $lCode = if ($null -ne $data -and $data.PSObject.Properties['Idioma'] -and -not [string]::IsNullOrWhiteSpace([string]$data.Idioma)) {
@@ -828,21 +1010,25 @@ public static class ShellThumbnailV2 {
                         Replace('{rutaCompleta}', $DirDestino).
                         Replace('{archivo}', $NombreArchivo)
 
-                    if (Test-Path -LiteralPath $RutaSonido) {
-                        try {
-                            $player = New-Object System.Media.SoundPlayer($RutaSonido)
-                            $player.Play()
-                        } catch {}
-                    }
+                    Sync-AirDropJson
+                    if ($script:JsonCacheNotif) {
+                        if ($script:JsonCacheSound -and (Test-Path -LiteralPath $RutaSonido)) {
+                            try {
+                                $player = New-Object System.Media.SoundPlayer($RutaSonido)
+                                $player.Play()
+                            } catch {}
+                        }
 
-                    if ($Notifier -and -not [string]::IsNullOrWhiteSpace($mensajeFinal)) {
-                        try {
-                            $textoSeguro = [System.Security.SecurityElement]::Escape($mensajeFinal)
-                            $toastXml = New-Object Windows.Data.Xml.Dom.XmlDocument
-                            $toastXml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$textoSeguro</text></binding></visual><audio silent='true'/></toast>")
-                            $toast = [Windows.UI.Notifications.ToastNotification]::new($toastXml)
-                            $Notifier.Show($toast)
-                        } catch {}
+                        if ($Notifier -and -not [string]::IsNullOrWhiteSpace($mensajeFinal)) {
+                            try {
+                                $textoSeguro = [System.Security.SecurityElement]::Escape($mensajeFinal)
+                                $uriCarpeta  = [System.Security.SecurityElement]::Escape(([System.Uri]::new($DirDestino)).AbsoluteUri)
+                                $toastXml = New-Object Windows.Data.Xml.Dom.XmlDocument
+                                $toastXml.LoadXml("<toast activationType='protocol' launch='$uriCarpeta'><visual><binding template='ToastGeneric'><text>$textoSeguro</text></binding></visual><audio silent='true'/></toast>")
+                                $toast = [Windows.UI.Notifications.ToastNotification]::new($toastXml)
+                                $Notifier.Show($toast)
+                            } catch {}
+                        }
                     }
 
                     if ($Target.AbrirCarpeta) {
@@ -1169,6 +1355,22 @@ public static class ShellThumbnailV2 {
         $itemAbrir.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
         $itemAbrir.Add_Click({ Start-Process wscript.exe -ArgumentList "`"$vbsGuiPath`"" })
 
+        $itemAirPlayHttp = $menu.Items.Add($tInit.IniciarAirPlay)
+        $itemAirPlayHttp.Margin = New-Object System.Windows.Forms.Padding(0, 3, 0, 3)
+        $itemAirPlayHttp.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+        $itemAirPlayHttp.Visible = (Test-Path -LiteralPath $airPlayExePath -PathType Leaf)
+        $itemAirPlayHttp.Add_Click({
+            try {
+                $apProc = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+                $running = Get-Process -Name $apProc -ErrorAction SilentlyContinue
+                if ($running) {
+                    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+                } elseif (Test-Path -LiteralPath $airPlayExePath -PathType Leaf) {
+                    Start-Process -FilePath $airPlayExePath -WorkingDirectory $appDataFolder
+                }
+            } catch {}
+        })
+
         $itemSalir = $menu.Items.Add($tInit.Salir)
         $itemSalir.Margin = New-Object System.Windows.Forms.Padding(0, 3, 0, 0)
         $itemSalir.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
@@ -1191,6 +1393,13 @@ public static class ShellThumbnailV2 {
                 $tNow = Obtener-TextosTray
                 $itemAbrir.Text = $tNow.Abrir
                 $itemSalir.Text = $tNow.Salir
+                $apInst = Test-Path -LiteralPath $airPlayExePath -PathType Leaf
+                $itemAirPlayHttp.Visible = $apInst
+                if ($apInst) {
+                    $apProc = [System.IO.Path]::GetFileNameWithoutExtension($AirPlayExeName)
+                    $apRun  = [bool](Get-Process -Name $apProc -ErrorAction SilentlyContinue)
+                    $itemAirPlayHttp.Text = if ($apRun) { $tNow.DetenerAirPlay } else { $tNow.IniciarAirPlay }
+                }
                 $attrValue = 2
                 [Win32]::DwmSetWindowAttribute($menu.Handle, 33, [ref]$attrValue, 4) | Out-Null
             } catch {}
@@ -1226,15 +1435,295 @@ function Get-AppConfig {
         if (-not (Get-Member -InputObject $data -Name "Idioma" -ErrorAction SilentlyContinue))        { $data | Add-Member -MemberType NoteProperty -Name "Idioma" -Value "" }
         if (-not (Get-Member -InputObject $data -Name "Modo" -ErrorAction SilentlyContinue))          { $data | Add-Member -MemberType NoteProperty -Name "Modo" -Value "HTTP" }
         if (-not (Get-Member -InputObject $data -Name "TokenHttp" -ErrorAction SilentlyContinue))     { $data | Add-Member -MemberType NoteProperty -Name "TokenHttp" -Value "" }
-        if (-not (Get-Member -InputObject $data -Name "HttpBackup" -ErrorAction SilentlyContinue))    { $data | Add-Member -MemberType NoteProperty -Name "HttpBackup" -Value $null }
+        if (-not (Get-Member -InputObject $data -Name "HttpBackup" -ErrorAction SilentlyContinue))         { $data | Add-Member -MemberType NoteProperty -Name "HttpBackup" -Value $null }
+        if (-not (Get-Member -InputObject $data -Name "Notificaciones" -ErrorAction SilentlyContinue))     { $data | Add-Member -MemberType NoteProperty -Name "Notificaciones" -Value $true }
+        if (-not (Get-Member -InputObject $data -Name "SonidoNotificacion" -ErrorAction SilentlyContinue)) { $data | Add-Member -MemberType NoteProperty -Name "SonidoNotificacion" -Value $true }
+        if (-not (Get-Member -InputObject $data -Name "CarpetaAnclada" -ErrorAction SilentlyContinue))     { $data | Add-Member -MemberType NoteProperty -Name "CarpetaAnclada" -Value "" }
         return $data
     }
-    return [PSCustomObject]@{ Usuario=""; Contrasena=""; Creado=""; Carpeta=""; CarpetaActiva=""; Idioma=""; Modo="HTTP"; TokenHttp=""; HttpBackup=$null }
+    return [PSCustomObject]@{ Usuario=""; Contrasena=""; Creado=""; Carpeta=""; CarpetaActiva=""; Idioma=""; Modo="HTTP"; TokenHttp=""; HttpBackup=$null; Notificaciones=$true; SonidoNotificacion=$true; CarpetaAnclada="" }
 }
 
 function Save-AppConfig ($configData) {
     if (-not (Test-Path $appDataFolder)) { New-Item -ItemType Directory -Path $appDataFolder | Out-Null }
     $configData | ConvertTo-Json -Depth 5 | Set-Content -Path $jsonPath -Encoding UTF8
+}
+
+function Test-FolderPinnedQuickAccess([string]$PathNorm) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($PathNorm)) { return $false }
+        $sh = New-Object -ComObject Shell.Application
+        $qa = $sh.Namespace("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        if (-not $qa) { return $false }
+        foreach ($it in @($qa.Items())) {
+            if ($it.IsFolder -and $it.Path -and ($it.Path.TrimEnd('\') -ieq $PathNorm)) {
+                $verbs = @($it.Verbs() | ForEach-Object { ($_.Name -replace '&', '') })
+                if ($verbs | Where-Object { $_ -match '(?i)unpin|desanclar' }) { return $true }
+                if (-not ($verbs | Where-Object { $_ -match '(?i)pin to|anclar a' })) { return $true }
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Remove-AirDropQuickAccess {
+    param([string]$FolderPath = "")
+    try {
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+            $cfg = Get-AppConfig
+            if ($cfg -and $cfg.CarpetaAnclada) { $FolderPath = [string]$cfg.CarpetaAnclada }
+            elseif ($cfg -and $cfg.Carpeta)    { $FolderPath = [string]$cfg.Carpeta }
+        }
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) { return }
+        $norm = $FolderPath.Trim().TrimEnd('\')
+        $sh = New-Object -ComObject Shell.Application
+        $qa = $sh.Namespace("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        if (-not $qa) { return }
+        foreach ($it in @($qa.Items())) {
+            if ($it.IsFolder -and $it.Path -and ($it.Path.TrimEnd('\') -ieq $norm)) {
+                try { $it.InvokeVerb("unpinfromhome") } catch {}
+                if (Test-FolderPinnedQuickAccess $norm) {
+                    try {
+                        $vUnpin = $it.Verbs() | Where-Object { ($_.Name -replace '&', '') -match '(?i)unpin|desanclar' } | Select-Object -First 1
+                        if ($vUnpin) { $vUnpin.DoIt() }
+                    } catch {}
+                }
+            }
+        }
+    } catch {}
+}
+
+function Update-AirDropQuickAccess {
+    param([string]$FolderPath = "")
+    try {
+        $cfg = Get-AppConfig
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+            if ($cfg -and $cfg.Carpeta) { $FolderPath = [string]$cfg.Carpeta }
+        }
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) { return }
+        if (-not (Test-Path -LiteralPath $FolderPath -PathType Container)) { return }
+
+        $norm = $FolderPath.Trim().TrimEnd('\')
+        $prev = if ($cfg -and $cfg.CarpetaAnclada) { ([string]$cfg.CarpetaAnclada).Trim().TrimEnd('\') } else { "" }
+
+        if ($prev -and ($prev -ine $norm)) {
+            Remove-AirDropQuickAccess -FolderPath $prev
+        }
+
+        if (-not (Test-FolderPinnedQuickAccess $norm)) {
+            $sh = New-Object -ComObject Shell.Application
+            $ns = $sh.Namespace($norm)
+            if ($ns -and $ns.Self) {
+                $ns.Self.InvokeVerb("pintohome")
+            }
+        }
+
+        if ($cfg -and ($prev -ine $norm) -and (Test-Path -LiteralPath $appDataFolder)) {
+            $cfg.CarpetaAnclada = $norm
+            Save-AppConfig $cfg
+        }
+    } catch {}
+}
+
+function Remove-AirDropSendTo {
+    try {
+        $sendToDir = [Environment]::GetFolderPath('SendTo')
+        if (-not $sendToDir -or -not (Test-Path -LiteralPath $sendToDir)) { return }
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($f in (Get-ChildItem -LiteralPath $sendToDir -Filter "*.lnk" -File -ErrorAction SilentlyContinue)) {
+            try {
+                $sc = $wsh.CreateShortcut($f.FullName)
+                $isOurs = ($sc.Description -like "AirDrop SendTo*") -or
+                          ($sc.Arguments -like "*SendTo.vbs*" -and $sc.Arguments -like "*AirDrop*")
+                if ($isOurs) {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+    } catch {}
+}
+
+function Update-AirDropSendTo {
+    param(
+        [string]$FolderPath = "",
+        [string]$LangCode   = "",
+        [switch]$Force
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $appDataFolder)) { return }
+        $cfg = Get-AppConfig
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+            if ($cfg -and $cfg.Carpeta) { $FolderPath = [string]$cfg.Carpeta }
+            elseif ($TxtRuta -and $TxtRuta.Text) { $FolderPath = [string]$TxtRuta.Text }
+        }
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+            Remove-AirDropSendTo
+            return
+        }
+
+        if ([string]::IsNullOrWhiteSpace($LangCode)) {
+            if ($global:IdiomaActivo) { $LangCode = [string]$global:IdiomaActivo }
+            elseif ($cfg -and $cfg.Idioma) { $LangCode = [string]$cfg.Idioma }
+            else { $LangCode = "es" }
+        }
+
+        $trimmed = $FolderPath.Trim().TrimEnd('\', '/')
+        if ($trimmed -match '^[A-Za-z]:$') {
+            $folderName = $trimmed.Substring(0, 1).ToUpperInvariant()
+        } else {
+            $folderName = [System.IO.Path]::GetFileName($trimmed)
+        }
+        if ([string]::IsNullOrWhiteSpace($folderName)) { $folderName = "AirDrop" }
+        foreach ($c in [System.IO.Path]::GetInvalidFileNameChars()) {
+            $folderName = $folderName.Replace([string]$c, '')
+        }
+        $folderName = $folderName.Trim().TrimEnd('.')
+        if ([string]::IsNullOrWhiteSpace($folderName)) { $folderName = "AirDrop" }
+
+        $tplMove = "{folder}"
+        $tplCopy = if ($LangCode -ieq "en") { "{folder} (create a copy)" } else { "{folder} (crear una copia)" }
+        if ($global:DictLangs -and $global:DictLangs.ContainsKey($LangCode)) {
+            $dStr = $global:DictLangs[$LangCode].Strings
+            if ($dStr -is [System.Collections.Hashtable]) {
+                if ($dStr.ContainsKey("SendToMover"))  { $tplMove = [string]$dStr["SendToMover"] }
+                if ($dStr.ContainsKey("SendToCopiar")) { $tplCopy = [string]$dStr["SendToCopiar"] }
+            } elseif ($null -ne $dStr) {
+                if ($null -ne $dStr.PSObject.Properties["SendToMover"])  { $tplMove = [string]$dStr.SendToMover }
+                if ($null -ne $dStr.PSObject.Properties["SendToCopiar"]) { $tplCopy = [string]$dStr.SendToCopiar }
+            }
+        }
+
+        $moveName = $tplMove.Replace("{folder}", $folderName)
+        $copyName = $tplCopy.Replace("{folder}", $folderName)
+        foreach ($c in [System.IO.Path]::GetInvalidFileNameChars()) {
+            $moveName = $moveName.Replace([string]$c, '')
+            $copyName = $copyName.Replace([string]$c, '')
+        }
+        $sendToDir = [Environment]::GetFolderPath('SendTo')
+        if (-not $sendToDir -or -not (Test-Path -LiteralPath $sendToDir)) { return }
+
+        $lnkMove = Join-Path $sendToDir ($moveName.Trim().TrimEnd('.') + ".lnk")
+        $lnkCopy = Join-Path $sendToDir ($copyName.Trim().TrimEnd('.') + ".lnk")
+
+        if (-not $Force -and (Test-Path -LiteralPath $vbsSendToPath) -and (Test-Path -LiteralPath $lnkMove) -and (Test-Path -LiteralPath $lnkCopy)) {
+            $wshChk = New-Object -ComObject WScript.Shell
+            $oursCount = 0
+            foreach ($f in (Get-ChildItem -LiteralPath $sendToDir -Filter "*.lnk" -File -ErrorAction SilentlyContinue)) {
+                try {
+                    $scChk = $wshChk.CreateShortcut($f.FullName)
+                    if (($scChk.Description -like "AirDrop SendTo*") -or ($scChk.Arguments -like "*SendTo.vbs*" -and $scChk.Arguments -like "*AirDrop*")) {
+                        $oursCount++
+                    }
+                } catch {}
+            }
+            if ($oursCount -eq 2) { return }
+        }
+
+        $vbsLines = @(
+            'Option Explicit',
+            'If WScript.Arguments.Count < 2 Then WScript.Quit 0',
+            'Dim mode, fso, scriptDir, jsonFile, destPath',
+            'mode = LCase(Trim(WScript.Arguments(0)))',
+            'If mode <> "move" And mode <> "copy" Then WScript.Quit 0',
+            'Set fso = CreateObject("Scripting.FileSystemObject")',
+            'scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)',
+            'jsonFile = fso.BuildPath(scriptDir, "credentials.json")',
+            'If Not fso.FileExists(jsonFile) Then WScript.Quit 0',
+            'destPath = Trim(ReadTargetFolder(jsonFile))',
+            'If Len(destPath) > 3 And Right(destPath, 1) = "\" Then destPath = Left(destPath, Len(destPath) - 1)',
+            'If destPath = "" Or Not fso.FolderExists(destPath) Then WScript.Quit 0',
+            'Dim sh, destNS, i, src, srcCmp, dstCmp, parentCmp',
+            'Set sh = CreateObject("Shell.Application")',
+            'Set destNS = sh.NameSpace(destPath)',
+            'If destNS Is Nothing Then WScript.Quit 0',
+            'dstCmp = LCase(destPath)',
+            'For i = 1 To WScript.Arguments.Count - 1',
+            '    src = WScript.Arguments(i)',
+            '    If Len(src) > 3 And Right(src, 1) = "\" Then src = Left(src, Len(src) - 1)',
+            '    If fso.FileExists(src) Or fso.FolderExists(src) Then',
+            '        srcCmp = LCase(src)',
+            '        If srcCmp <> dstCmp Then',
+            '            If fso.FolderExists(src) And Left(dstCmp & "\", Len(srcCmp) + 1) = srcCmp & "\" Then',
+            '                Rem Omitir si el destino esta dentro de la carpeta origen',
+            '            ElseIf mode = "move" Then',
+            '                parentCmp = LCase(fso.GetParentFolderName(src))',
+            '                If Len(parentCmp) > 3 And Right(parentCmp, 1) = "\" Then parentCmp = Left(parentCmp, Len(parentCmp) - 1)',
+            '                If parentCmp <> dstCmp Then',
+            '                    On Error Resume Next',
+            '                    destNS.MoveHere src, 0',
+            '                    Err.Clear',
+            '                    On Error GoTo 0',
+            '                End If',
+            '            Else',
+            '                On Error Resume Next',
+            '                destNS.CopyHere src, 0',
+            '                Err.Clear',
+            '                On Error GoTo 0',
+            '            End If',
+            '        End If',
+            '    End If',
+            'Next',
+            'Function ReadTargetFolder(path)',
+            '    Dim stm, txt, re, ms, raw, i, ch, nx, hexStr, out',
+            '    On Error Resume Next',
+            '    Set stm = CreateObject("ADODB.Stream")',
+            '    stm.Type = 2',
+            '    stm.Charset = "utf-8"',
+            '    stm.Open',
+            '    stm.LoadFromFile path',
+            '    txt = stm.ReadText(-1)',
+            '    stm.Close',
+            '    If Err.Number <> 0 Then ReadTargetFolder = "": Exit Function',
+            '    On Error GoTo 0',
+            '    Set re = New RegExp',
+            '    re.Pattern = """Carpeta""\s*:\s*""((?:\\.|[^""\\])*)"""',
+            '    re.IgnoreCase = True',
+            '    Set ms = re.Execute(txt)',
+            '    If ms.Count = 0 Then ReadTargetFolder = "": Exit Function',
+            '    raw = ms(0).SubMatches(0)',
+            '    out = ""',
+            '    i = 1',
+            '    Do While i <= Len(raw)',
+            '        ch = Mid(raw, i, 1)',
+            '        If ch = "\" And i < Len(raw) Then',
+            '            nx = Mid(raw, i + 1, 1)',
+            '            If nx = "u" And i + 5 <= Len(raw) Then',
+            '                hexStr = Mid(raw, i + 2, 4)',
+            '                On Error Resume Next',
+            '                out = out & ChrW(CLng("&H" & hexStr))',
+            '                If Err.Number <> 0 Then out = out & "\u" & hexStr: Err.Clear',
+            '                On Error GoTo 0',
+            '                i = i + 6',
+            '            Else',
+            '                out = out & nx',
+            '                i = i + 2',
+            '            End If',
+            '        Else',
+            '            out = out & ch',
+            '            i = i + 1',
+            '        End If',
+            '    Loop',
+            '    ReadTargetFolder = out',
+            'End Function'
+        )
+        [System.IO.File]::WriteAllText($vbsSendToPath, ($vbsLines -join "`r`n"), [System.Text.Encoding]::ASCII)
+
+        Remove-AirDropSendTo
+
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($entry in @(
+            @{ Path = $lnkMove; Mode = "move"; Desc = "AirDrop SendTo (Move)" },
+            @{ Path = $lnkCopy; Mode = "copy"; Desc = "AirDrop SendTo (Copy)" }
+        )) {
+            $sc = $wsh.CreateShortcut($entry.Path)
+            $sc.TargetPath = "$env:WINDIR\System32\wscript.exe"
+            $sc.Arguments  = "`"$vbsSendToPath`" $($entry.Mode)"
+            $sc.WorkingDirectory = $appDataFolder
+            $sc.Description = $entry.Desc
+            if (Test-Path -LiteralPath $icoDest) { $sc.IconLocation = "$icoDest, 0" }
+            $sc.Save()
+        }
+    } catch {}
 }
 
 function Invoke-AdminCommand {
@@ -1331,6 +1820,8 @@ function Invoke-AirDropUninstall {
     Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\AirDrop.App' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $uninstallRegPath -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $startMenuPath) { Remove-Item $startMenuPath -Force -ErrorAction SilentlyContinue }
+    Remove-AirDropSendTo
+    Remove-AirDropQuickAccess
 
     $cmdArgs = "/c ping 127.0.0.1 -n 4 > nul & cd /d %TEMP% & rmdir /s /q `"$appDataFolder`""
     Start-Process cmd.exe -ArgumentList $cmdArgs -WindowStyle Hidden -WorkingDirectory "C:\"
@@ -2314,7 +2805,7 @@ $d_FadeFilaPC = "0:0:0.3"
     </Window.Triggers>
 
     <!-- CONTENEDOR PRINCIPAL -->
-    <Grid x:Name="BordePrincipal" Opacity="0" Margin="26,20,26,32" RenderTransformOrigin="0.5,0.5" Width="550" VerticalAlignment="Top">
+    <Grid x:Name="BordePrincipal" AllowDrop="True" Opacity="0" Margin="26,20,26,32" RenderTransformOrigin="0.5,0.5" Width="550" VerticalAlignment="Top">
         <Grid.RenderTransform>
             <TransformGroup>
                 <ScaleTransform x:Name="WindowScale" ScaleX="0.88" ScaleY="0.88"/>
@@ -2330,8 +2821,8 @@ $d_FadeFilaPC = "0:0:0.3"
         </Border>
 
         <!-- Capa 2: Ventana con Bisel Interno de Cristal -->
-        <Border CornerRadius="12" Background="#FFF5F5F7" BorderBrush="#28000000" BorderThickness="1" ClipToBounds="True">
-            <Border CornerRadius="11" BorderBrush="#CCFFFFFF" BorderThickness="1" ClipToBounds="True">
+        <Border x:Name="BordeVentanaMarco" CornerRadius="12" Background="#FFF5F5F7" BorderBrush="#28000000" BorderThickness="1" ClipToBounds="True">
+            <Border x:Name="BordeContenidoBlur" CornerRadius="11" BorderBrush="#CCFFFFFF" BorderThickness="1" ClipToBounds="True">
                 <Grid>
                     <!-- SEMÁFORO MACOS (Centrado sub-píxel exacto y grosor óptico nativo) -->
                     <StackPanel x:Name="PanelSemaforo" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="14,14,0,0" Panel.ZIndex="100" Background="Transparent" UseLayoutRounding="False" SnapsToDevicePixels="False">
@@ -3667,6 +4158,15 @@ $d_FadeFilaPC = "0:0:0.3"
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Tarjeta de Notificaciones -->
+                                    <Border Background="#FFFFFF" BorderBrush="#E5E5EA" BorderThickness="1" CornerRadius="8" Margin="0,0,0,8" Padding="12,9" RenderOptions.ClearTypeHint="Enabled">
+                                        <StackPanel>
+                                            <CheckBox x:Name="ChkNotifActivas" Style="{StaticResource MacCheckbox}" Content="Notificaciones" FontSize="13" FontWeight="SemiBold" Margin="0,1,0,8"/>
+                                            <Rectangle Height="1" Fill="#EFEFF4"/>
+                                            <CheckBox x:Name="ChkNotifSonido" Style="{StaticResource MacCheckbox}" Content="Sonido de notificaci&#x00F3;n" FontSize="12.5" Margin="0,8,0,2"/>
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- Tarjeta de Modo de transferencia (HTTP / SMB) -->
                                     <Border Background="#FFFFFF" BorderBrush="#E5E5EA" BorderThickness="1" CornerRadius="8" Margin="0,0,0,8" Padding="12,9" RenderOptions.ClearTypeHint="Enabled">
                                         <StackPanel>
@@ -3891,6 +4391,14 @@ $d_FadeFilaPC = "0:0:0.3"
                 </Grid>
             </Border>
         </Border>
+
+        <!-- Capa 3: Overlay Drag & Drop -->
+        <Border x:Name="DropOverlay" CornerRadius="12" Background="#CCF5F5F7" BorderBrush="#007AFF" BorderThickness="2" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False" Panel.ZIndex="999">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="36,0">
+                <TextBlock x:Name="TxtDropTitle" Text="Suelte los archivos para moverlos a AirDrop" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="16" FontWeight="SemiBold" Foreground="#1D1D1F" TextAlignment="Center" TextWrapping="Wrap"/>
+                <TextBlock x:Name="TxtDropSub" Text="Mantenga presionada la tecla Ctrl para enviar una copia." FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="12.5" Foreground="#6E6E73" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,0"/>
+            </StackPanel>
+        </Border>
     </Grid>
 </Window>
 "@
@@ -3980,7 +4488,172 @@ $global:Window.Add_Activated({
     }
 })
 
-$BordePrincipal = $global:Window.FindName("BordePrincipal")
+$BordePrincipal    = $global:Window.FindName("BordePrincipal")
+$BordeVentanaMarco = $global:Window.FindName("BordeVentanaMarco")
+$ChkNotifActivas   = $global:Window.FindName("ChkNotifActivas")
+$ChkNotifSonido    = $global:Window.FindName("ChkNotifSonido")
+
+$global:IgnorarClickNotif = $false
+function Sync-NotifSettingsUI {
+    if (-not $ChkNotifActivas -or -not $ChkNotifSonido) { return }
+    $cfgN = Get-AppConfig
+    $nOn  = [bool]$cfgN.Notificaciones
+    $sOn  = [bool]$cfgN.SonidoNotificacion
+    $global:IgnorarClickNotif  = $true
+    $ChkNotifActivas.IsChecked = $nOn
+    $ChkNotifSonido.IsChecked  = $sOn
+    $ChkNotifSonido.IsEnabled  = $nOn
+    $ChkNotifSonido.Opacity    = if ($nOn) { 1.0 } else { 0.45 }
+    $global:IgnorarClickNotif  = $false
+}
+
+if ($ChkNotifActivas -and $ChkNotifSonido) {
+    $onToggleNotif = {
+        if ($global:IgnorarClickNotif) { return }
+        $nOn = [bool]$ChkNotifActivas.IsChecked
+        $ChkNotifSonido.IsEnabled = $nOn
+        $ChkNotifSonido.Opacity   = if ($nOn) { 1.0 } else { 0.45 }
+        if ($isInstalled -or (Test-Path -LiteralPath $jsonPath)) {
+            $cfgN = Get-AppConfig
+            $cfgN.Notificaciones = $nOn
+            Save-AppConfig $cfgN
+        }
+    }
+    $ChkNotifActivas.Add_Checked($onToggleNotif)
+    $ChkNotifActivas.Add_Unchecked($onToggleNotif)
+
+    $onToggleSonido = {
+        if ($global:IgnorarClickNotif) { return }
+        if ($isInstalled -or (Test-Path -LiteralPath $jsonPath)) {
+            $cfgN = Get-AppConfig
+            $cfgN.SonidoNotificacion = [bool]$ChkNotifSonido.IsChecked
+            Save-AppConfig $cfgN
+        }
+    }
+    $ChkNotifSonido.Add_Checked($onToggleSonido)
+    $ChkNotifSonido.Add_Unchecked($onToggleSonido)
+    Sync-NotifSettingsUI
+}
+
+# Drag & Drop sobre cualquier zona de la ventana hacia la carpeta activa (Mover por defecto, Ctrl = Copiar)
+$BordeContenidoBlur = $global:Window.FindName("BordeContenidoBlur")
+$DropOverlay        = $global:Window.FindName("DropOverlay")
+$TxtDropTitle       = $global:Window.FindName("TxtDropTitle")
+$TxtDropSub         = $global:Window.FindName("TxtDropSub")
+
+$global:Window.AllowDrop   = $true
+$global:DropOverlayVisible = $false
+$global:DropBlurEffect     = New-Object System.Windows.Media.Effects.BlurEffect
+$global:DropBlurEffect.Radius        = 10
+$global:DropBlurEffect.RenderingBias = [System.Windows.Media.Effects.RenderingBias]::Performance
+
+$global:TimerDropLeave = New-Object System.Windows.Threading.DispatcherTimer
+$global:TimerDropLeave.Interval = [TimeSpan]::FromMilliseconds(75)
+$global:TimerDropLeave.Add_Tick({
+    $global:TimerDropLeave.Stop()
+    Set-DropHighlight -Active $false
+})
+
+function Set-DropHighlight {
+    param([bool]$Active, [bool]$IsCopy = $false, [string]$DestPath = "")
+    if ($global:TimerDropLeave) { $global:TimerDropLeave.Stop() }
+    if (-not $DropOverlay) { return }
+
+    if ($Active) {
+        $folderLabel = "AirDrop"
+        if (-not [string]::IsNullOrWhiteSpace($DestPath)) {
+            $tr = $DestPath.Trim().TrimEnd('\', '/')
+            $leaf = if ($tr -match '^[A-Za-z]:$') { $tr.Substring(0, 1).ToUpperInvariant() } else { [System.IO.Path]::GetFileName($tr) }
+            if (-not [string]::IsNullOrWhiteSpace($leaf)) { $folderLabel = $leaf }
+        }
+        $kTitle = if ($IsCopy) { "DropCopyTitle" } else { "DropMoveTitle" }
+        $kSub   = if ($IsCopy) { "DropCopySub" }   else { "DropMoveSub" }
+        if ($TxtDropTitle) { $TxtDropTitle.Text = (Get-LangString $kTitle).Replace("{folder}", $folderLabel) }
+        if ($TxtDropSub)   { $TxtDropSub.Text   = (Get-LangString $kSub) }
+
+        if (-not $global:DropOverlayVisible) {
+            $global:DropOverlayVisible = $true
+            if ($BordeContenidoBlur) { $BordeContenidoBlur.Effect = $global:DropBlurEffect }
+            $DropOverlay.Visibility = "Visible"
+            $animIn = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, 1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(110)))
+            $DropOverlay.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $animIn)
+        }
+    } elseif ($global:DropOverlayVisible) {
+        $global:DropOverlayVisible = $false
+        if ($BordeContenidoBlur) { $BordeContenidoBlur.Effect = $null }
+        $DropOverlay.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $DropOverlay.Opacity    = 0.0
+        $DropOverlay.Visibility = "Collapsed"
+    }
+}
+
+$onDragOver = {
+    param($s, $e)
+    $ok = $false
+    $destD = ""
+    if ($e.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+        $cfgD = Get-AppConfig
+        $destD = if ($cfgD -and $cfgD.Carpeta) { [string]$cfgD.Carpeta } elseif ($TxtRuta -and $TxtRuta.Text) { [string]$TxtRuta.Text } else { "" }
+        if ($destD -and (Test-Path -LiteralPath $destD -PathType Container)) { $ok = $true }
+    }
+    if ($ok) {
+        $isCopy = (($e.KeyStates -band [System.Windows.DragDropKeyStates]::ControlKey) -eq [System.Windows.DragDropKeyStates]::ControlKey)
+        $e.Effects = if ($isCopy) { [System.Windows.DragDropEffects]::Copy } else { [System.Windows.DragDropEffects]::Move }
+        Set-DropHighlight -Active $true -IsCopy $isCopy -DestPath $destD
+    } else {
+        $e.Effects = [System.Windows.DragDropEffects]::None
+        Set-DropHighlight -Active $false
+    }
+    $e.Handled = $true
+}
+$global:Window.Add_PreviewDragEnter($onDragOver)
+$global:Window.Add_PreviewDragOver($onDragOver)
+$global:Window.Add_PreviewDragLeave({
+    param($s, $e)
+    if ($global:TimerDropLeave) {
+        $global:TimerDropLeave.Stop()
+        $global:TimerDropLeave.Start()
+    }
+})
+$global:Window.Add_PreviewDrop({
+    param($s, $e)
+    Set-DropHighlight -Active $false
+    if (-not $e.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) { return }
+    $e.Handled = $true
+
+    $dropped = @($e.Data.GetData([System.Windows.DataFormats]::FileDrop))
+    if ($dropped.Count -eq 0) { return }
+    $cfgD = Get-AppConfig
+    $destD = if ($cfgD -and $cfgD.Carpeta) { [string]$cfgD.Carpeta } elseif ($TxtRuta -and $TxtRuta.Text) { [string]$TxtRuta.Text } else { "" }
+    if ([string]::IsNullOrWhiteSpace($destD) -or -not (Test-Path -LiteralPath $destD -PathType Container)) { return }
+
+    $isCopy   = (($e.KeyStates -band [System.Windows.DragDropKeyStates]::ControlKey) -eq [System.Windows.DragDropKeyStates]::ControlKey)
+    $destNorm = $destD.Trim().TrimEnd('\')
+
+    $global:Window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
+        try {
+            $sh     = New-Object -ComObject Shell.Application
+            $destNS = $sh.NameSpace($destNorm)
+            if (-not $destNS) { return }
+            $dstCmp = $destNorm.ToLowerInvariant()
+            foreach ($src in $dropped) {
+                if ([string]::IsNullOrWhiteSpace($src)) { continue }
+                $srcClean = $src.Trim().TrimEnd('\')
+                if (-not (Test-Path -LiteralPath $srcClean)) { continue }
+                $srcCmp = $srcClean.ToLowerInvariant()
+                if ($srcCmp -eq $dstCmp) { continue }
+                if ((Test-Path -LiteralPath $srcClean -PathType Container) -and ($dstCmp + '\').StartsWith($srcCmp + '\')) { continue }
+                if ($isCopy) {
+                    $destNS.CopyHere($srcClean, 0)
+                } else {
+                    $parent = ([System.IO.Path]::GetDirectoryName($srcClean))
+                    if ($parent -and ($parent.TrimEnd('\').ToLowerInvariant() -eq $dstCmp)) { continue }
+                    $destNS.MoveHere($srcClean, 0)
+                }
+            }
+        } catch {}
+    }.GetNewClosure()) | Out-Null
+})
 $BtnLogo = $global:Window.FindName("BtnLogo")
 $LogoImage = $global:Window.FindName("LogoImage")
 $TxtAirDropTitle = $global:Window.FindName("TxtAirDropTitle")
@@ -4301,7 +4974,7 @@ $global:DictLangs["es"] = @{
         "DlgCarpetaTitulo"           = "Seleccionar carpeta para recibir archivos"
         "DlgCarpetaArchivo"          = "Seleccionar esta carpeta"
         "ToastRecibidos"             = "Se recibieron archivos"
-        "TrayAbrir"                  = "Abrir AirDrop"
+        "TrayAbrir"                  = "Abrir"
         "TraySalir"                  = "Salir"
 
         # --- Selector de Modo y Textos HTTP ---
@@ -4358,6 +5031,17 @@ $global:DictLangs["es"] = @{
         "TxtAirPlayReconnectNote"    = "Calidad y FPS se aplican al reconectar Duplicar pantalla."
         "ChkAirPlayTopmost"          = "Siempre visible"
         "ChkAirPlayAspect"           = "Mantener relaci$([char]0x00F3)n de aspecto"
+        "SendToMover"                = "{folder}"
+        "SendToCopiar"               = "{folder} (crear una copia)"
+        "TxtNotifTitulo"             = "Notificaciones"
+        "ChkNotifActivas"            = "Notificaciones"
+        "ChkNotifSonido"             = "Sonido de notificaci$([char]0x00F3)n"
+        "TrayIniciarAirPlay"         = "Iniciar AirPlay"
+        "TrayDetenerAirPlay"         = "Detener AirPlay"
+        "DropMoveTitle"              = "Suelte los archivos para moverlos a {folder}"
+        "DropCopyTitle"              = "Suelte los archivos para copiarlos en {folder}"
+        "DropMoveSub"                = "Mantenga presionada la tecla Ctrl para enviar una copia."
+        "DropCopySub"                = "Se enviar$([char]0x00E1) una copia a la carpeta seleccionada."
     }
 }
 
@@ -4479,7 +5163,7 @@ $global:DictLangs["en"] = @{
         "DlgCarpetaTitulo"           = "Choose a folder to receive files"
         "DlgCarpetaArchivo"          = "Select this folder"
         "ToastRecibidos"             = "Files received"
-        "TrayAbrir"                  = "Open AirDrop"
+        "TrayAbrir"                  = "Open"
         "TraySalir"                  = "Quit"
 
         # --- Mode Selector & HTTP Texts ---
@@ -4536,6 +5220,17 @@ $global:DictLangs["en"] = @{
         "TxtAirPlayReconnectNote"    = "Quality and FPS apply when reconnecting Screen Mirroring."
         "ChkAirPlayTopmost"          = "Always on top"
         "ChkAirPlayAspect"           = "Keep aspect ratio"
+        "SendToMover"                = "{folder}"
+        "SendToCopiar"               = "{folder} (create a copy)"
+        "TxtNotifTitulo"             = "Notifications"
+        "ChkNotifActivas"            = "Notifications"
+        "ChkNotifSonido"             = "Notification sound"
+        "TrayIniciarAirPlay"         = "Start AirPlay"
+        "TrayDetenerAirPlay"         = "Stop AirPlay"
+        "DropMoveTitle"              = "Drop files to move them to {folder}"
+        "DropCopyTitle"              = "Drop files to copy them to {folder}"
+        "DropMoveSub"                = "Hold the Ctrl key to send a copy instead."
+        "DropCopySub"                = "A copy will be sent to the selected folder."
     }
 }
 
@@ -4684,6 +5379,7 @@ function Set-Idioma([string]$langCode) {
     if (-not $global:DictLangs.ContainsKey($langCode)) { return }
     Inicializar-MapaIdiomas
     $global:IdiomaActivo = $langCode
+    if ($isInstalled) { Update-AirDropSendTo -LangCode $langCode }
     $dict = $global:DictLangs[$langCode].Strings
     
     $claves = if ($dict -is [System.Collections.Hashtable]) { $dict.Keys } else { $dict.PSObject.Properties.Name }
@@ -4706,6 +5402,9 @@ function Set-Idioma([string]$langCode) {
     $PlaceholderUsuario  = $global:Window.FindName("PlaceholderUsuario")
     $PlaceholderPassword = $global:Window.FindName("PlaceholderPassword")
     $TxtRuta             = $global:Window.FindName("TxtRuta")
+    $elNT = $global:Window.FindName("TxtNotifTitulo");  if ($elNT) { $elNT.Text    = Get-LangString "TxtNotifTitulo" }
+    $elNA = $global:Window.FindName("ChkNotifActivas"); if ($elNA) { $elNA.Content = Get-LangString "ChkNotifActivas" }
+    $elNS = $global:Window.FindName("ChkNotifSonido");  if ($elNS) { $elNS.Content = Get-LangString "ChkNotifSonido" }
     $cfg                 = Get-AppConfig
     
     if ($PlaceholderUsuario)  { $PlaceholderUsuario.Text = Get-LangString "PhUsuario" }
@@ -6945,6 +7644,8 @@ WshShell.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Byp
             if (Test-Path $icoDest) { $shortcut.IconLocation = "$icoDest, 0" }
             $shortcut.Save()
         } catch { }
+        Update-AirDropSendTo -Force
+        Update-AirDropQuickAccess
 
         if ($ModoDestino -eq "SMB") {
             # Mantener SMB: no toca permisos, ni share, ni usuario local; solo actualiza tarea a AirDrop (SMB)
@@ -7441,6 +8142,10 @@ $BtnExaminar.Add_Click({
             $TxtRuta.Text = $selectedPath
             $cfg.Carpeta  = $selectedPath
             Save-AppConfig $cfg
+            if ($isInstalled) {
+                Update-AirDropSendTo -FolderPath $selectedPath -Force
+                Update-AirDropQuickAccess -FolderPath $selectedPath
+            }
             return
         }
 
@@ -7470,6 +8175,10 @@ $BtnExaminar.Add_Click({
             $global:IgnorarClick = $true; $ChkCompartida.IsChecked = $false; $global:IgnorarClick = $false
         }
         Save-AppConfig $cfg
+        if ($isInstalled) {
+            Update-AirDropSendTo -FolderPath $selectedPath -Force
+            Update-AirDropQuickAccess -FolderPath $selectedPath
+        }
     }
 })
 
